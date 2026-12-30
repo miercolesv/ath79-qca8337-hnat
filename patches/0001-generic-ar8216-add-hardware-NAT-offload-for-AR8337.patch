@@ -25,18 +25,18 @@ against a software model of the switch.
 
 Not yet tested on hardware.
 ---
- target/linux/generic/config-6.18                   |    1 +
- .../linux/generic/files/drivers/net/phy/ar8216.c   |  135 ++
- .../linux/generic/files/drivers/net/phy/ar8216.h   |    7 +-
- .../linux/generic/files/drivers/net/phy/ar8327.c   |   36 +
- .../linux/generic/files/drivers/net/phy/ar8327.h   |    2 +
- .../generic/files/drivers/net/phy/ar8327_hnat.c    | 1551 ++++++++++++++++++++
- .../generic/files/drivers/net/phy/ar8327_hnat.h    |  180 +++
- .../files/drivers/net/phy/ar8327_hnat_sim.h        |  494 +++++++
- .../files/drivers/net/phy/ar8327_hnat_test.c       | 1064 ++++++++++++++
- .../generic/files/include/linux/ar8216_hnat.h      |   24 +
- .../hack-6.18/700-swconfig_switch_drivers.patch    |   23 +-
- 11 files changed, 3514 insertions(+), 3 deletions(-)
+ target/linux/generic/config-6.18              |    1 +
+ .../generic/files/drivers/net/phy/ar8216.c    |  135 ++
+ .../generic/files/drivers/net/phy/ar8216.h    |    7 +-
+ .../generic/files/drivers/net/phy/ar8327.c    |   36 +
+ .../generic/files/drivers/net/phy/ar8327.h    |    2 +
+ .../files/drivers/net/phy/ar8327_hnat.c       | 1637 +++++++++++++++++
+ .../files/drivers/net/phy/ar8327_hnat.h       |  185 ++
+ .../files/drivers/net/phy/ar8327_hnat_sim.h   |  520 ++++++
+ .../files/drivers/net/phy/ar8327_hnat_test.c  | 1064 +++++++++++
+ .../generic/files/include/linux/ar8216_hnat.h |   24 +
+ .../700-swconfig_switch_drivers.patch         |   23 +-
+ 11 files changed, 3631 insertions(+), 3 deletions(-)
  create mode 100644 target/linux/generic/files/drivers/net/phy/ar8327_hnat.c
  create mode 100644 target/linux/generic/files/drivers/net/phy/ar8327_hnat.h
  create mode 100644 target/linux/generic/files/drivers/net/phy/ar8327_hnat_sim.h
@@ -351,10 +351,10 @@ index 33cd051..8f45f3a 100644
  #define   AR8327_ATU_FUNC_OP			BITS(0, 4)
 diff --git a/target/linux/generic/files/drivers/net/phy/ar8327_hnat.c b/target/linux/generic/files/drivers/net/phy/ar8327_hnat.c
 new file mode 100644
-index 0000000..c07de85
+index 0000000..136e959
 --- /dev/null
 +++ b/target/linux/generic/files/drivers/net/phy/ar8327_hnat.c
-@@ -0,0 +1,1551 @@
+@@ -0,0 +1,1637 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * AR8337/QCA8337 hardware NAPT offload for the netfilter flowtable
@@ -476,7 +476,15 @@ index 0000000..c07de85
 +	u8 mac[ETH_ALEN];
 +};
 +
++/* Reserve the last ACL slots for exact, port-0-only gateway matches. */
++#define HNAT_UPLOAD_SLOTS 32
++#define HNAT_UPLOAD_BASE (HNAT_ACL_SLOTS - HNAT_UPLOAD_SLOTS)
++
 +struct hnat_flow {
++	struct rcu_head rcu;
++	struct hlist_node upload_node;
++	u8 counter;
++	u8 cpu_acl;			/* absolute slot, zero if unused */
 +	struct hlist_node node;
 +	struct hnat_key key;
 +	struct hnat_half half[HNAT_DIRS];
@@ -523,6 +531,10 @@ index 0000000..c07de85
 +	DECLARE_HASHTABLE(cookies, 10);
 +	DECLARE_HASHTABLE(hosts, 6);
 +	struct hnat_flow *by_index[HNAT_NAPT_ENTRIES];
++	struct hlist_head upload[HNAT_UPLOAD_SLOTS];
++	DECLARE_BITMAP(upload_used, HNAT_UPLOAD_SLOTS);
++	u16 gateway_index;
++	bool upload_space;
 +	struct {
 +		u32 ip;
 +		unsigned int refs;
@@ -654,7 +666,7 @@ index 0000000..c07de85
 +	       FIELD_PREP(HNAT_NAPT2_PUB_IDX, flow->pub) |
 +	       FIELD_PREP(HNAT_NAPT2_PUB_PORT, k->pub_port);
 +	w[3] = HNAT_NAPT3_CNT_EN |
-+	       FIELD_PREP(HNAT_NAPT3_CNT_IDX, k->priv_port % HNAT_COUNTERS) |
++	       FIELD_PREP(HNAT_NAPT3_CNT_IDX, flow->counter) |
 +	       FIELD_PREP(HNAT_NAPT3_PROTO, proto) |
 +	       FIELD_PREP(HNAT_NAPT3_ACTION, HNAT_ACTION_FORWARD) |
 +	       FIELD_PREP(HNAT_NAPT3_PRIV_IP_HI, k->priv_ip >> 12);
@@ -804,7 +816,7 @@ index 0000000..c07de85
 +}
 +
 +/*
-+ * Every rule spans two slots: one checks that the frame is addressed to the
++ * Each wired rule spans two slots: one checks that the frame is addressed to the
 + * router's MAC, the other checks the packet. That keeps bridged LAN traffic out
 + * of all rules. Two-slot rules start at an even slot and carry the action in
 + * both.
@@ -980,8 +992,65 @@ index 0000000..c07de85
 +		slot = hnat_acl_ip4(h, slot, HNAT_LAN, &ip4);
 +	}
 +
++	h->gateway_index = gateway;
++	h->upload_space = slot <= HNAT_UPLOAD_BASE;
 +	for (; slot < HNAT_ACL_SLOTS; slot++)
 +		hnat_write(h, HNAT_REG_ACL_MASK(slot, 4), 0);
++}
++
++/*
++ * The stock gateway uses one IPv4 slot and a host pointer, without force
++ * mode. Limit it to one installed tuple on port 0. No wildcard rule on
++ * that port may intercept routed or bridged software traffic.
++ */
++static unsigned int hnat_upload_slot(u32 src, u32 dst, u16 sport, u16 dport, u8 proto)
++{
++	return jhash_3words(src, dst, (u32)sport << 16 | dport, proto) &
++	       (HNAT_UPLOAD_SLOTS - 1);
++}
++
++static void hnat_upload_add(struct ar8327_hnat *h, struct hnat_flow *flow)
++{
++	const struct hnat_key *k = &flow->key;
++	unsigned int i, slot;
++	struct hnat_acl acl = {};
++
++	if (!h->ops->cpu_upload || !h->upload_space ||
++	    flow->host->port != HNAT_CPU_PORT ||
++	    (k->remote_ip & h->topo.lan_mask) == h->topo.lan_net ||
++	    k->remote_ip == HNAT_GATEWAY_KEY)
++		return;
++	i = hnat_upload_slot(k->priv_ip, k->remote_ip, k->priv_port,
++			     k->remote_port, k->proto);
++	slot = find_first_zero_bit(h->upload_used, HNAT_UPLOAD_SLOTS);
++	if (slot == HNAT_UPLOAD_SLOTS)
++		return;
++
++	acl.val[0] = k->remote_ip;
++	acl.val[1] = k->priv_ip;
++	acl.val[2] = (u32)k->remote_port << 16 | k->proto;
++	acl.val[3] = k->priv_port;
++	acl.val[4] = BIT(HNAT_CPU_PORT);
++	acl.mask[0] = acl.mask[1] = ~0U;
++	acl.mask[2] = GENMASK(31, 16) | GENMASK(7, 0);
++	acl.mask[3] = HNAT_ACL_IP4_MASK3_PORTS | GENMASK(15, 0);
++	acl.mask[4] = FIELD_PREP(HNAT_ACL_MASK4_TYPE, HNAT_ACL_TYPE_IP4) |
++		      FIELD_PREP(HNAT_ACL_MASK4_SPAN, HNAT_ACL_SPAN_SINGLE);
++	acl.act[1] = HNAT_ACL_ACT1_HOST_EN |
++		     FIELD_PREP(HNAT_ACL_ACT1_HOST_IDX, h->gateway_index);
++	__set_bit(slot, h->upload_used);
++	flow->cpu_acl = HNAT_UPLOAD_BASE + slot;
++	hnat_acl_write(h, flow->cpu_acl, &acl);
++	hlist_add_head_rcu(&flow->upload_node, &h->upload[i]);
++}
++
++static void hnat_upload_del(struct ar8327_hnat *h, struct hnat_flow *flow)
++{
++	if (!flow->cpu_acl)
++		return;
++	hlist_del_rcu(&flow->upload_node);
++	__clear_bit(flow->cpu_acl - HNAT_UPLOAD_BASE, h->upload_used);
++	hnat_write(h, HNAT_REG_ACL_MASK(flow->cpu_acl, 4), 0);
 +}
 +
 +/* ---- global setup ---- */
@@ -1092,7 +1161,11 @@ index 0000000..c07de85
 +
 +		for (i = 0; i < 2; i++) {
 +			for (zone = 0; zone < HNAT_ZONES; zone++) {
-+				if (!(h->zone_ports[zone] & BIT(port + i)))
++				u32 ports = h->zone_ports[zone];
++
++				if (h->ops->cpu_clients && zone == HNAT_LAN)
++					ports |= BIT(HNAT_CPU_PORT);
++				if (!(ports & BIT(port + i)))
 +					continue;
 +				clear |= 0xfffU << (i * 16);
 +				set |= (u32)topo->vid[zone] << (i * 16);
@@ -1164,7 +1237,10 @@ index 0000000..c07de85
 +		if (flow->half[i].used)
 +			hash_del(&flow->half[i].node);
 +	hash_del(&flow->node);
-+	kfree(flow);
++	if (flow->cpu_acl)
++		kfree_rcu(flow, rcu);
++	else
++		kfree(flow);
 +}
 +
 +/* Remove a flow from the hardware and forget it */
@@ -1173,6 +1249,7 @@ index 0000000..c07de85
 +	u32 w[HNAT_TBL_WORDS];
 +
 +	if (flow->in_hw) {
++		hnat_upload_del(h, flow);
 +		hnat_napt_words(flow, w);
 +		hnat_tbl_cmd(h, HNAT_TBL_NAPT, HNAT_OP_DEL, 0, w);
 +		h->by_index[flow->index] = NULL;
@@ -1201,8 +1278,10 @@ index 0000000..c07de85
 +	h->backoff = false;
 +	memset(h->by_index, 0, sizeof(h->by_index));
 +	memset(h->pub, 0, sizeof(h->pub));
-+	hash_for_each_safe(h->flows, i, tmp, flow, node)
++	hash_for_each_safe(h->flows, i, tmp, flow, node) {
++		hnat_upload_del(h, flow);
 +		hnat_flow_free(flow);
++	}
 +	hash_for_each_safe(h->hosts, i, tmp, host, node) {
 +		hash_del(&host->node);
 +		kfree(host);
@@ -1241,7 +1320,8 @@ index 0000000..c07de85
 +	topo.gw_port = port;
 +
 +	port = h->ops->find_port(h->ctx, in->dmac, topo.vid[HNAT_LAN]);
-+	if (port <= HNAT_CPU_PORT)
++	if (port < HNAT_CPU_PORT ||
++	    (port == HNAT_CPU_PORT && !h->ops->cpu_clients))
 +		return hnat_reject(h, HNAT_REJ_PORT, -EOPNOTSUPP);
 +
 +	if (!h->started || memcmp(&h->topo, &topo, sizeof(topo))) {
@@ -1266,6 +1346,11 @@ index 0000000..c07de85
 +	}
 +	flow->pub = pub;
 +	flow->host = host;
++	/* Dedicate one counter set to CPU clients during an upload trial. */
++	if (h->ops->cpu_upload && port == HNAT_CPU_PORT)
++		flow->counter = HNAT_COUNTERS - 1;
++	else
++		flow->counter = flow->key.priv_port % (HNAT_COUNTERS - h->ops->cpu_upload);
 +
 +	hnat_napt_words(flow, w);
 +	idx = hnat_tbl_cmd(h, HNAT_TBL_NAPT, HNAT_OP_ADD, 0, w);
@@ -1283,6 +1368,7 @@ index 0000000..c07de85
 +	h->by_index[idx] = flow;
 +	flow->index = idx;
 +	flow->in_hw = true;
++	hnat_upload_add(h, flow);
 +	h->nr_hw++;
 +	h->stats[HNAT_STAT_ADDED]++;
 +	/* Further inserts must not move an already scheduled scan. */
@@ -1842,7 +1928,7 @@ index 0000000..c07de85
 +}
 +DEFINE_SHOW_ATTRIBUTE(hnat_status);
 +
-+/* Raw hardware counters. Each is shared by one in eight private ports. */
++/* Raw hardware counters. The upload trial reserves the last set for port 0. */
 +static int hnat_counters_show(struct seq_file *s, void *unused)
 +{
 +	struct ar8327_hnat *h = s->private;
@@ -1908,10 +1994,10 @@ index 0000000..c07de85
 +EXPORT_SYMBOL_GPL(ar8327_hnat_destroy);
 diff --git a/target/linux/generic/files/drivers/net/phy/ar8327_hnat.h b/target/linux/generic/files/drivers/net/phy/ar8327_hnat.h
 new file mode 100644
-index 0000000..e510b83
+index 0000000..11cda80
 --- /dev/null
 +++ b/target/linux/generic/files/drivers/net/phy/ar8327_hnat.h
-@@ -0,0 +1,180 @@
+@@ -0,0 +1,185 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * AR8337/QCA8337 hardware NAPT offload
@@ -2036,6 +2122,7 @@ index 0000000..e510b83
 +#define   HNAT_ACL_MASK4_SPAN		GENMASK(7, 6)
 +#define     HNAT_ACL_SPAN_START		0
 +#define     HNAT_ACL_SPAN_END		2
++#define     HNAT_ACL_SPAN_SINGLE	3
 +#define   HNAT_ACL_IP4_MASK3_PORTS	GENMASK(17, 16)
 +#define   HNAT_ACL_IP4_TCP_FLAGS	GENMASK(29, 24)
 +#define   HNAT_ACL_ACT1_HOST_EN		BIT(16)
@@ -2059,6 +2146,8 @@ index 0000000..e510b83
 + *	subset that sends the VLAN tagged. Returns 0 if the VLAN is unknown.
 + * @find_port: port behind which @mac was learned in @vid, or -errno
 + * @lan_mask: netmask of the local subnet on VLAN @vid of @dev holding @ip, or 0
++ * @cpu_clients: allow LAN clients on port 0 for translated downloads
++ * @cpu_upload: allow exact gateway rules for installed port 0 flows
 + */
 +struct ar8327_hnat_ops {
 +	u32 (*read)(void *ctx, u32 reg);
@@ -2066,6 +2155,8 @@ index 0000000..e510b83
 +	u32 (*vlan_ports)(void *ctx, u16 vid, u32 *tagged);
 +	int (*find_port)(void *ctx, const u8 *mac, u16 vid);
 +	u32 (*lan_mask)(void *ctx, struct net_device *dev, u16 vid, u32 ip);
++	bool cpu_clients;
++	bool cpu_upload;
 +};
 +
 +#if IS_ENABLED(CONFIG_AR8216_PHY_HNAT)
@@ -2094,10 +2185,10 @@ index 0000000..e510b83
 +#endif
 diff --git a/target/linux/generic/files/drivers/net/phy/ar8327_hnat_sim.h b/target/linux/generic/files/drivers/net/phy/ar8327_hnat_sim.h
 new file mode 100644
-index 0000000..7718774
+index 0000000..65c0e9f
 --- /dev/null
 +++ b/target/linux/generic/files/drivers/net/phy/ar8327_hnat_sim.h
-@@ -0,0 +1,494 @@
+@@ -0,0 +1,520 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/*
 + * Software model of the AR8337 L3 engine, for tests only
@@ -2382,7 +2473,7 @@ index 0000000..7718774
 +		f[3] = p->sport;
 +		if (p->proto == IPPROTO_TCP)
 +			f[3] |= FIELD_PREP(HNAT_ACL_IP4_TCP_FLAGS, p->flags);
-+		/* both port fields must be in mask mode, they are unused */
++		/* both port fields must be in mask mode */
 +		if ((mask[3] & HNAT_ACL_IP4_MASK3_PORTS) !=
 +		    HNAT_ACL_IP4_MASK3_PORTS)
 +			s->bad++;
@@ -2437,21 +2528,40 @@ index 0000000..7718774
 +	if (!(s->reg[HNAT_REG_MODULE_EN / 4] & HNAT_MODULE_EN_ACL))
 +		return;
 +
-+	for (slot = 0; slot < HNAT_ACL_SLOTS; slot += 2) {
++	for (slot = 0; slot < HNAT_ACL_SLOTS; slot++) {
 +		u32 m0 = s->reg[HNAT_REG_ACL_MASK(slot, 4) / 4];
-+		u32 m1 = s->reg[HNAT_REG_ACL_MASK(slot + 1, 4) / 4];
++		u32 m1;
 +		u32 act1, act2;
 +
 +		if (!FIELD_GET(HNAT_ACL_MASK4_TYPE, m0))
 +			continue;
++		if (FIELD_GET(HNAT_ACL_MASK4_SPAN, m0) == HNAT_ACL_SPAN_SINGLE) {
++			act1 = s->reg[HNAT_REG_ACL_ACT(slot, 1) / 4];
++			if (m0 != 0xc2 || s->reg[HNAT_REG_ACL_VAL(slot, 4) / 4] != BIT(0) ||
++			    !(act1 & HNAT_ACL_ACT1_HOST_EN) || (act1 & GENMASK(15, 14)))
++				s->bad++;
++			if (sim_slot_match(s, slot, p)) {
++				*host = FIELD_GET(HNAT_ACL_ACT1_HOST_IDX, act1);
++				if (!s->merge_acl)
++					break;
++			}
++			continue;
++		}
++		if (slot & 1) {
++			s->bad++;
++			continue;
++		}
++		m1 = s->reg[HNAT_REG_ACL_MASK(slot + 1, 4) / 4];
 +		if (FIELD_GET(HNAT_ACL_MASK4_SPAN, m0) != HNAT_ACL_SPAN_START ||
 +		    FIELD_GET(HNAT_ACL_MASK4_SPAN, m1) != HNAT_ACL_SPAN_END) {
 +			s->bad++;
 +			continue;
 +		}
 +		if (!sim_slot_match(s, slot, p) ||
-+		    !sim_slot_match(s, slot + 1, p))
++		    !sim_slot_match(s, slot + 1, p)) {
++			slot++;
 +			continue;
++		}
 +
 +		act1 = s->reg[HNAT_REG_ACL_ACT(slot, 1) / 4];
 +		act2 = s->reg[HNAT_REG_ACL_ACT(slot, 2) / 4];
@@ -2464,6 +2574,7 @@ index 0000000..7718774
 +			*host = FIELD_GET(HNAT_ACL_ACT1_HOST_IDX, act1);
 +		if (!s->merge_acl)
 +			break;
++		slot++;
 +	}
 +}
 +
@@ -2500,7 +2611,7 @@ index 0000000..7718774
 +	bool l4 = p->proto == IPPROTO_TCP || p->proto == IPPROTO_UDP;
 +	bool cpu;
 +	u32 *e, *n;
-+	int host, i, intf;
++	int host, i, intf, counter = -1;
 +
 +	sim_acl(s, p, &cpu, &host);
 +	if (cpu)
@@ -2537,6 +2648,8 @@ index 0000000..7718774
 +		if (i == HNAT_NAPT_ENTRIES)
 +			return TO_CPU;
 +		e[4] = HNAT_NAPT_AGE_FRESH;
++		if (e[3] & HNAT_NAPT3_CNT_EN)
++			counter = HNAT_REG_COUNTER(FIELD_GET(HNAT_NAPT3_CNT_IDX, e[3]), 0);
 +		p->sport = FIELD_GET(HNAT_NAPT2_PUB_PORT, e[2]);
 +		i = FIELD_GET(HNAT_NAPT2_PUB_IDX, e[2]);
 +		if (!(s->reg[HNAT_REG_PUB_VALID / 4] & BIT(i)) ||
@@ -2564,6 +2677,8 @@ index 0000000..7718774
 +		}
 +		if (i < HNAT_NAPT_ENTRIES) {
 +			e[4] = HNAT_NAPT_AGE_FRESH;
++			if (e[3] & HNAT_NAPT3_CNT_EN)
++				counter = HNAT_REG_COUNTER(FIELD_GET(HNAT_NAPT3_CNT_IDX, e[3]), 2);
 +			p->dport = FIELD_GET(HNAT_NAPT1_PRIV_PORT, e[1]);
 +			p->dip = FIELD_GET(HNAT_NAPT3_PRIV_IP_HI, e[3]) << 12 |
 +				 FIELD_GET(HNAT_NAPT2_PRIV_IP_LO, e[2]);
@@ -2587,6 +2702,8 @@ index 0000000..7718774
 +			   s->reg[HNAT_REG_INTF(intf, 1) / 4]) +
 +		 (FIELD_GET(HNAT_HOST5_INTF, n[5]) >> 3);
 +	p->port = FIELD_GET(HNAT_HOST5_PORT, n[5]);
++	if (counter >= 0)
++		s->reg[counter / 4]++;
 +	p->ttl--;
 +	return ROUTED;
 +}

@@ -48,6 +48,7 @@ echo "$(strings "$ko" | grep ^vermagic), $($nm -u "$ko" | wc -l) kernel function
 rm -rf release; mkdir release; cp "$apk" $fw4 release/; a=$(basename "$apk"); kernel=${ko#root/lib/modules/}
 {
 	echo "For OpenWrt $rel (kernel ${kernel%%/*}) on ath79/generic, doesn't load on other versions. Tested devices are listed in the README."; echo
+	echo "Wired LAN/WAN traffic and Wi-Fi downloads are translated by the switch, Wi-Fi uploads are not."; echo
 	echo '```'
 	echo "scp -O $a ${fw4:+fw4.uc }root@192.168.1.1:/tmp/"
 	echo "ssh root@192.168.1.1"

@@ -217,3 +217,9 @@ the gateway host entry; use the default-route rule with force L3 mode = SNAT (S)
 4. NAPT bucket depth.
 5. Whether several matching ACL rules are merged.
 6. What happens to UDP without checksum, and to protocols without ports.
+
+## 13. Wi-Fi clients at port 0
+
+The stock firmware binds the gateway rule to port 0 as well as the LAN ports. The switch also translates uploads from
+port 0 if a rule there matches the connection (addresses, protocol and ports) and selects the gateway's host entry,
+with force mode 0. A single-slot IPv4 rule has mask word 4 = 0xc2.

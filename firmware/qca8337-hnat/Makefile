@@ -4,7 +4,7 @@ include $(TOPDIR)/rules.mk
 include $(INCLUDE_DIR)/kernel.mk
 
 PKG_NAME:=qca8337-hnat
-PKG_RELEASE:=2
+PKG_RELEASE:=3
 PKG_LICENSE:=GPL-2.0-only
 
 include $(INCLUDE_DIR)/package.mk
@@ -18,9 +18,9 @@ define KernelPackage/qca8337-hnat
 endef
 
 define KernelPackage/qca8337-hnat/description
-  Lets the switch forward established IPv4 connections between LAN and WAN when
-  hardware flow offloading is enabled in the firewall. Used on the TP-Link
-  Archer C7 v5.
+  Offloads established wired IPv4 connections and IPv4 downloads to Wi-Fi
+  clients when hardware flow offloading is enabled in the firewall. Wi-Fi
+  uploads stay in software. Used on the TP-Link Archer C7 v5.
 endef
 
 define Build/Compile
