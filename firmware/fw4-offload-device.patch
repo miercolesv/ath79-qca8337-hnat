@@ -1,0 +1,21 @@
+Resolve VLAN interfaces to the port below for hardware flow offloading
+
+With swconfig switches fw4 of 25.12.6 attaches the flowtable to eth0.1 and eth0.2.
+Connections then reach the offload driver without VLAN and next hop, so nothing is
+offloaded. Later versions of firewall4 attach it to eth0, as this change does.
+
+--- a/usr/share/ucode/fw4.uc
++++ b/usr/share/ucode/fw4.uc
+@@ -428,7 +428,11 @@
+ 	let devs = [];
+ 
+ 	if (dir) {
+-		switch (devstatus[devname]?.devtype) {
++		// ask the kernel, the status of netifd may lack the type
++		let devtype = match(fs.readfile(`/sys/class/net/${devname}/uevent`), /DEVTYPE=([^\n]+)/)?.[1]
++			?? devstatus?.[devname]?.devtype;
++
++		switch (devtype) {
+ 		case 'vlan':
+ 		case 'bridge':
+ 			let e;

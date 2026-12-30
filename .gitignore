@@ -1,0 +1,3 @@
+/work/
+*.ko
+__pycache__/

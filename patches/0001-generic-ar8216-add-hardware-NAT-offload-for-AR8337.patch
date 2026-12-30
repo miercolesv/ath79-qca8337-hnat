@@ -1,0 +1,3749 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ath79-qca8337-hnat <noreply@ath79-qca8337-hnat.invalid>
+Date: Mon, 28 Dec 2026 01:19:34 +0000
+Subject: [PATCH 1/3] generic: ar8216: add hardware NAT offload for AR8337
+
+The AR8337/QCA8337 can translate and forward established TCP and UDP
+connections between its LAN and WAN ports. Use it for flowtables with
+"flags offload".
+
+The flowtable sends one rule per direction, the switch needs one entry per
+connection, so an entry is written once both rules have arrived. Whatever
+the switch does not recognise goes to the CPU. ACL rules additionally keep
+these packets on the CPU: TCP SYN, FIN and RST, expiring TTL, fragments,
+IP options, UDP without checksum and destinations inside the LAN.
+
+Supported is one LAN subnet and one gateway with a static or DHCP address.
+Everything else stays in software: IPv6, PPPoE, wireless clients, double
+NAT. Conntrack counters do not include offloaded traffic.
+
+The switch is not publicly documented. The register use follows the
+qca-ssdk sources that vendors published under an ISC license.
+
+Nothing changes for boards that do not opt in. A KUnit test runs the code
+against a software model of the switch.
+
+Not yet tested on hardware.
+---
+ target/linux/generic/config-6.18                   |    1 +
+ .../linux/generic/files/drivers/net/phy/ar8216.c   |  135 ++
+ .../linux/generic/files/drivers/net/phy/ar8216.h   |    7 +-
+ .../linux/generic/files/drivers/net/phy/ar8327.c   |   36 +
+ .../linux/generic/files/drivers/net/phy/ar8327.h   |    2 +
+ .../generic/files/drivers/net/phy/ar8327_hnat.c    | 1551 ++++++++++++++++++++
+ .../generic/files/drivers/net/phy/ar8327_hnat.h    |  180 +++
+ .../files/drivers/net/phy/ar8327_hnat_sim.h        |  494 +++++++
+ .../files/drivers/net/phy/ar8327_hnat_test.c       | 1064 ++++++++++++++
+ .../generic/files/include/linux/ar8216_hnat.h      |   24 +
+ .../hack-6.18/700-swconfig_switch_drivers.patch    |   23 +-
+ 11 files changed, 3514 insertions(+), 3 deletions(-)
+ create mode 100644 target/linux/generic/files/drivers/net/phy/ar8327_hnat.c
+ create mode 100644 target/linux/generic/files/drivers/net/phy/ar8327_hnat.h
+ create mode 100644 target/linux/generic/files/drivers/net/phy/ar8327_hnat_sim.h
+ create mode 100644 target/linux/generic/files/drivers/net/phy/ar8327_hnat_test.c
+ create mode 100644 target/linux/generic/files/include/linux/ar8216_hnat.h
+
+diff --git a/target/linux/generic/config-6.18 b/target/linux/generic/config-6.18
+index 2293a0e..c8f93d5 100644
+--- a/target/linux/generic/config-6.18
++++ b/target/linux/generic/config-6.18
+@@ -241,6 +241,7 @@ CONFIG_ALLOW_DEV_COREDUMP=y
+ # CONFIG_AQUANTIA_PHY is not set
+ # CONFIG_AR5523 is not set
+ # CONFIG_AR8216_PHY is not set
++# CONFIG_AR8216_PHY_HNAT is not set
+ # CONFIG_AR8216_PHY_LEDS is not set
+ # CONFIG_ARCH_ACTIONS is not set
+ # CONFIG_ARCH_AIROHA is not set
+diff --git a/target/linux/generic/files/drivers/net/phy/ar8216.c b/target/linux/generic/files/drivers/net/phy/ar8216.c
+index a01590c..3a29186 100644
+--- a/target/linux/generic/files/drivers/net/phy/ar8216.c
++++ b/target/linux/generic/files/drivers/net/phy/ar8216.c
+@@ -20,6 +20,9 @@
+ #include <linux/init.h>
+ #include <linux/list.h>
+ #include <linux/if_ether.h>
++#include <linux/if_vlan.h>
++#include <linux/inetdevice.h>
++#include <linux/ar8216_hnat.h>
+ #include <linux/skbuff.h>
+ #include <linux/netdevice.h>
+ #include <linux/netlink.h>
+@@ -36,6 +39,7 @@
+ #include <linux/workqueue.h>
+ 
+ #include "ar8216.h"
++#include "ar8327_hnat.h"
+ 
+ extern const struct ar8xxx_chip ar8327_chip;
+ extern const struct ar8xxx_chip ar8337_chip;
+@@ -1359,6 +1363,7 @@ ar8xxx_sw_hw_apply(struct switch_dev *dev)
+ 	u8 portmask[AR8X16_MAX_PORTS];
+ 	int i, j;
+ 
++	ar8327_hnat_suspend(priv->hnat);
+ 	mutex_lock(&priv->reg_mutex);
+ 	/* flush all vlan translation unit entries */
+ 	priv->chip->vtu_flush(priv);
+@@ -1406,6 +1411,7 @@ ar8xxx_sw_hw_apply(struct switch_dev *dev)
+ 		ar8xxx_set_age_time(priv, chip->reg_arl_ctrl);
+ 
+ 	mutex_unlock(&priv->reg_mutex);
++	ar8327_hnat_resume(priv->hnat);
+ 	return 0;
+ }
+ 
+@@ -1416,6 +1422,8 @@ ar8xxx_sw_reset_switch(struct switch_dev *dev)
+ 	const struct ar8xxx_chip *chip = priv->chip;
+ 	int i;
+ 
++	/* resumed by sw_hw_apply() once the VLAN setup is complete */
++	ar8327_hnat_suspend(priv->hnat);
+ 	mutex_lock(&priv->reg_mutex);
+ 	memset(&priv->ar8xxx_priv_volatile, 0, sizeof(priv->ar8xxx_priv_volatile));
+ 
+@@ -2752,6 +2760,127 @@ static const struct of_device_id ar8xxx_mdiodev_of_match[] = {
+ 	{ /* sentinel */ },
+ };
+ 
++#if IS_ENABLED(CONFIG_AR8216_PHY_HNAT)
++static u32
++ar8xxx_hnat_read(void *ctx, u32 reg)
++{
++	return ar8xxx_read(ctx, reg);
++}
++
++static void
++ar8xxx_hnat_write(void *ctx, u32 reg, u32 val)
++{
++	ar8xxx_write(ctx, reg, val);
++}
++
++static u32
++ar8xxx_hnat_vlan_ports(void *ctx, u16 vid, u32 *tagged)
++{
++	struct ar8xxx_priv *priv = ctx;
++	u32 ports;
++	int i, j;
++
++	*tagged = 0;
++	if (!priv->vlan)
++		return 0;
++
++	for (j = 0; j < priv->dev.vlans; j++) {
++		if (!priv->vlan_table[j] || priv->vlan_id[j] != vid)
++			continue;
++
++		ports = priv->vlan_table[j] & ~BIT(AR8216_PORT_CPU);
++		for (i = 0; i < priv->dev.ports; i++)
++			if ((ports & BIT(i)) &&
++			    ((priv->vlan_tagged & BIT(i)) ||
++			     priv->vlan_id[priv->pvid[i]] != vid))
++				*tagged |= BIT(i);
++		return ports;
++	}
++
++	return 0;
++}
++
++static int
++ar8xxx_hnat_find_port(void *ctx, const u8 *mac, u16 vid)
++{
++	return ar8327_find_port(ctx, mac, vid);
++}
++
++/* The VLAN device itself or the bridge it belongs to holds the address */
++static u32
++ar8xxx_hnat_lan_mask(void *ctx, struct net_device *dev, u16 vid, u32 ip)
++{
++	const struct in_ifaddr *ifa;
++	struct in_device *in_dev;
++	struct net_device *vdev, *upper;
++	u32 mask = 0;
++
++	rcu_read_lock();
++	vdev = __vlan_find_dev_deep_rcu(dev, htons(ETH_P_8021Q), vid);
++	if (!vdev)
++		goto out;
++
++	upper = netdev_master_upper_dev_get_rcu(vdev);
++	if (upper && netif_is_bridge_master(upper))
++		vdev = upper;
++
++	in_dev = __in_dev_get_rcu(vdev);
++	if (!in_dev)
++		goto out;
++
++	in_dev_for_each_ifa_rcu(ifa, in_dev) {
++		if (!inet_ifa_match(htonl(ip), ifa))
++			continue;
++		mask = ntohl(ifa->ifa_mask);
++		break;
++	}
++out:
++	rcu_read_unlock();
++	return mask;
++}
++
++static const struct ar8327_hnat_ops ar8xxx_hnat_ops = {
++	.read = ar8xxx_hnat_read,
++	.write = ar8xxx_hnat_write,
++	.vlan_ports = ar8xxx_hnat_vlan_ports,
++	.find_port = ar8xxx_hnat_find_port,
++	.lan_mask = ar8xxx_hnat_lan_mask,
++};
++
++int
++ar8xxx_hnat_setup_ft(struct device_node *np, struct net_device *dev,
++		     struct flow_block_offload *bo)
++{
++	struct ar8xxx_priv *priv;
++	int ret = -EOPNOTSUPP;
++
++	mutex_lock(&ar8xxx_dev_list_lock);
++	list_for_each_entry(priv, &ar8xxx_dev_list, list) {
++		if (priv->pdev->of_node != np || !priv->hnat)
++			continue;
++		ret = ar8327_hnat_setup_ft(priv->hnat, dev, bo);
++		break;
++	}
++	mutex_unlock(&ar8xxx_dev_list_lock);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(ar8xxx_hnat_setup_ft);
++
++static void
++ar8xxx_hnat_init(struct ar8xxx_priv *priv)
++{
++	if (chip_is_ar8337(priv))
++		priv->hnat = ar8327_hnat_create(&ar8xxx_hnat_ops, priv,
++						dev_name(priv->pdev));
++}
++#else
++static void
++ar8xxx_hnat_init(struct ar8xxx_priv *priv)
++{
++}
++#endif
++
+ static int
+ ar8xxx_mdiodev_probe(struct mdio_device *mdiodev)
+ {
+@@ -2825,6 +2954,10 @@ ar8xxx_mdiodev_probe(struct mdio_device *mdiodev)
+ 
+ 	dev_set_drvdata(&mdiodev->dev, priv);
+ 
++	mutex_lock(&ar8xxx_dev_list_lock);
++	ar8xxx_hnat_init(priv);
++	mutex_unlock(&ar8xxx_dev_list_lock);
++
+ 	return 0;
+ 
+ err_unregister_switch:
+@@ -2856,6 +2989,8 @@ ar8xxx_mdiodev_remove(struct mdio_device *mdiodev)
+ 	list_del(&priv->list);
+ 	mutex_unlock(&ar8xxx_dev_list_lock);
+ 
++	ar8327_hnat_destroy(priv->hnat);
++	priv->hnat = NULL;
+ 	unregister_switch(&priv->dev);
+ 	ar8xxx_mib_stop(priv);
+ 	ar8xxx_free(priv);
+diff --git a/target/linux/generic/files/drivers/net/phy/ar8216.h b/target/linux/generic/files/drivers/net/phy/ar8216.h
+index f046b35..c073a35 100644
+--- a/target/linux/generic/files/drivers/net/phy/ar8216.h
++++ b/target/linux/generic/files/drivers/net/phy/ar8216.h
+@@ -505,6 +505,8 @@ struct ar8xxx_priv {
+ 	struct list_head list;
+ 	unsigned int use_count;
+ 
++	struct ar8327_hnat *hnat;
++
+ 	/* all fields below are cleared on reset */
+ 	struct_group(ar8xxx_priv_volatile,
+ 		bool vlan;
+@@ -548,6 +550,8 @@ ar8xxx_phy_mmd_read(struct ar8xxx_priv *priv, int phy_addr, u16 addr, u16 reg);
+ void
+ ar8xxx_phy_init(struct ar8xxx_priv *priv);
+ int
++ar8327_find_port(struct ar8xxx_priv *priv, const u8 *mac, u16 vid);
++int
+ ar8xxx_sw_set_vlan(struct switch_dev *dev, const struct switch_attr *attr,
+ 		   struct switch_val *val);
+ int
+@@ -713,7 +717,8 @@ split_addr(u32 regaddr, u16 *r1, u16 *r2, u16 *page)
+ 	*r2 = regaddr & 0x7;
+ 
+ 	regaddr >>= 3;
+-	*page = regaddr & 0x1ff;
++	/* QCA8337 ACL and router tables use address bit 18. */
++	*page = regaddr & 0x3ff;
+ }
+ 
+ static inline void
+diff --git a/target/linux/generic/files/drivers/net/phy/ar8327.c b/target/linux/generic/files/drivers/net/phy/ar8327.c
+index 90e278b..6d2bf1b 100644
+--- a/target/linux/generic/files/drivers/net/phy/ar8327.c
++++ b/target/linux/generic/files/drivers/net/phy/ar8327.c
+@@ -25,6 +25,7 @@
+ #include <linux/of.h>
+ #include <linux/leds.h>
+ #include <linux/mdio.h>
++#include <linux/unaligned.h>
+ 
+ #include "ar8216.h"
+ #include "ar8327.h"
+@@ -979,6 +980,41 @@ static void ar8327_get_arl_entry(struct ar8xxx_priv *priv,
+ 	}
+ }
+ 
++/*
++ * Look up the port behind which @mac was learned in VLAN @vid. The registers
++ * are shared with the ARL table dump, so make sure the answer is for @mac.
++ */
++int
++ar8327_find_port(struct ar8xxx_priv *priv, const u8 *mac, u16 vid)
++{
++	u32 data0 = get_unaligned_be32(mac + 2);
++	u16 data1 = get_unaligned_be16(mac);
++	u32 val0, val1, val2;
++
++	if (ar8216_wait_bit(priv, AR8327_REG_ATU_FUNC,
++			    AR8327_ATU_FUNC_BUSY, 0))
++		return -EBUSY;
++
++	ar8xxx_write(priv, AR8327_REG_ATU_DATA0, data0);
++	ar8xxx_write(priv, AR8327_REG_ATU_DATA1, data1);
++	ar8xxx_write(priv, AR8327_REG_ATU_DATA2, vid << AR8327_ATU_VID_S);
++	ar8xxx_write(priv, AR8327_REG_ATU_FUNC,
++		     AR8327_ATU_FUNC_OP_SEARCH_MAC | AR8327_ATU_FUNC_BUSY);
++	if (ar8216_wait_bit(priv, AR8327_REG_ATU_FUNC,
++			    AR8327_ATU_FUNC_BUSY, 0))
++		return -EBUSY;
++
++	val0 = ar8xxx_read(priv, AR8327_REG_ATU_DATA0);
++	val1 = ar8xxx_read(priv, AR8327_REG_ATU_DATA1);
++	val2 = ar8xxx_read(priv, AR8327_REG_ATU_DATA2);
++
++	if (!(val2 & AR8327_ATU_STATUS) || val0 != data0 ||
++	    (val1 & 0xffff) != data1 || !(val1 & AR8327_ATU_PORTS))
++		return -ENOENT;
++
++	return __ffs((val1 & AR8327_ATU_PORTS) >> AR8327_ATU_PORTS_S);
++}
++
+ static int
+ ar8327_sw_hw_apply(struct switch_dev *dev)
+ {
+diff --git a/target/linux/generic/files/drivers/net/phy/ar8327.h b/target/linux/generic/files/drivers/net/phy/ar8327.h
+index 33cd051..8f45f3a 100644
+--- a/target/linux/generic/files/drivers/net/phy/ar8327.h
++++ b/target/linux/generic/files/drivers/net/phy/ar8327.h
+@@ -209,6 +209,8 @@
+ #define   AR8327_ATU_PORT6			BIT(22)
+ #define AR8327_REG_ATU_DATA2			0x608
+ #define   AR8327_ATU_STATUS			BITS(0, 4)
++#define   AR8327_ATU_VID			BITS(8, 12)
++#define   AR8327_ATU_VID_S			8
+ 
+ #define AR8327_REG_ATU_FUNC			0x60c
+ #define   AR8327_ATU_FUNC_OP			BITS(0, 4)
+diff --git a/target/linux/generic/files/drivers/net/phy/ar8327_hnat.c b/target/linux/generic/files/drivers/net/phy/ar8327_hnat.c
+new file mode 100644
+index 0000000..c07de85
+--- /dev/null
++++ b/target/linux/generic/files/drivers/net/phy/ar8327_hnat.c
+@@ -0,0 +1,1551 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * AR8337/QCA8337 hardware NAPT offload for the netfilter flowtable
++ *
++ * The switch can translate and route established TCP/UDP connections between
++ * its LAN and WAN ports without involving the CPU. Everything it does not
++ * recognise goes to the CPU port, so the software path stays authoritative.
++ *
++ * One NAPT entry serves both directions of a connection, while the flowtable
++ * hands over one rule per direction. An entry is programmed when both rules
++ * have arrived, because each rule only knows the next hop of its own direction.
++ */
++#include <linux/bitfield.h>
++#include <linux/debugfs.h>
++#include <linux/delay.h>
++#include <linux/etherdevice.h>
++#include <linux/hashtable.h>
++#include <linux/if_vlan.h>
++#include <linux/inetdevice.h>
++#include <linux/jhash.h>
++#include <linux/kref.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/seq_file.h>
++#include <linux/slab.h>
++#include <linux/unaligned.h>
++#include <linux/workqueue.h>
++#include <net/flow_offload.h>
++#include <net/pkt_cls.h>
++
++#include "ar8327_hnat.h"
++
++#define HNAT_NUM_PORTS		7
++#define HNAT_CPU_PORT		0
++#define HNAT_AGE_INTERVAL	(10 * HZ)
++#define HNAT_AGE_BATCH		64
++/* Pause after a failed insert, so a full table does not eat MDIO bandwidth */
++#define HNAT_ADD_BACKOFF	(HZ / 4)
++/*
++ * The gateway's host entry is only reached through the ACL pointer. Keying it
++ * with an address that is never routed keeps it out of destination lookups.
++ */
++#define HNAT_GATEWAY_KEY	0xf0000001
++
++enum hnat_zone_id { HNAT_LAN, HNAT_WAN, HNAT_ZONES };
++enum hnat_dir { HNAT_OUT, HNAT_IN, HNAT_DIRS };	/* OUT is LAN to WAN */
++
++enum hnat_stat {
++	HNAT_STAT_ADDED,
++	HNAT_STAT_REMOVED,
++	HNAT_STAT_AGED,
++	HNAT_STAT_RESET,
++	/* reasons for leaving a flow to software */
++	HNAT_REJ_MATCH,
++	HNAT_REJ_ACTION,
++	HNAT_REJ_NAT,
++	HNAT_REJ_VLAN,
++	HNAT_REJ_PORT,
++	HNAT_REJ_SUBNET,
++	HNAT_REJ_TOPOLOGY,
++	HNAT_REJ_BACKOFF,
++	HNAT_REJ_FULL,
++	HNAT_REJ_HW,
++	HNAT_NUM_STATS,
++};
++
++static const char * const hnat_stat_names[HNAT_NUM_STATS] = {
++	[HNAT_STAT_ADDED]	= "entries added",
++	[HNAT_STAT_REMOVED]	= "entries removed",
++	[HNAT_STAT_AGED]	= "entries aged out",
++	[HNAT_STAT_RESET]	= "hardware resets",
++	[HNAT_REJ_MATCH]	= "punted: not plain IPv4 TCP/UDP",
++	[HNAT_REJ_ACTION]	= "punted: unsupported action",
++	[HNAT_REJ_NAT]		= "punted: not exactly one of SNAT/DNAT",
++	[HNAT_REJ_VLAN]		= "punted: VLAN layout",
++	[HNAT_REJ_PORT]		= "punted: host not on a switch port",
++	[HNAT_REJ_SUBNET]	= "punted: client outside the LAN subnet",
++	[HNAT_REJ_TOPOLOGY]	= "punted: other LAN, WAN or gateway in use",
++	[HNAT_REJ_BACKOFF]	= "punted: pause after failed insert",
++	[HNAT_REJ_FULL]		= "punted: no free table entry",
++	[HNAT_REJ_HW]		= "punted: hardware error",
++};
++
++struct hnat_key {
++	u32 priv_ip;
++	u32 remote_ip;
++	u32 pub_ip;
++	u16 priv_port;
++	u16 remote_port;
++	u16 pub_port;
++	u16 proto;
++};
++
++struct hnat_rule {
++	struct hnat_key key;
++	enum hnat_dir dir;
++	u8 dmac[ETH_ALEN];
++	u8 smac[ETH_ALEN];
++	u16 vid_in;
++	u16 vid_out;
++};
++
++struct hnat_flow;
++
++struct hnat_half {
++	struct hlist_node node;
++	struct hnat_flow *flow;
++	unsigned long cookie;
++	struct hnat_rule rule;
++	bool used;
++};
++
++struct hnat_host {
++	struct hlist_node node;
++	unsigned int refs;
++	u32 ip;
++	u16 index;
++	u8 port;
++	u8 mac[ETH_ALEN];
++};
++
++struct hnat_flow {
++	struct hlist_node node;
++	struct hnat_key key;
++	struct hnat_half half[HNAT_DIRS];
++	struct hnat_host *host;
++	u8 pub;
++	bool in_hw;
++	u16 index;
++};
++
++/* Everything that is programmed once and shared by all flows */
++struct hnat_topology {
++	u32 lan_net;
++	u32 lan_mask;
++	u16 vid[HNAT_ZONES];
++	u8 mac[HNAT_ZONES][ETH_ALEN];
++	u8 gw_mac[ETH_ALEN];
++	u8 gw_port;
++	u8 pad;
++};
++
++struct hnat_saved_reg {
++	u32 reg;
++	u32 val;
++};
++
++struct ar8327_hnat {
++	const struct ar8327_hnat_ops *ops;
++	void *ctx;
++	struct kref ref;
++	struct mutex lock;		/* all state below and table access */
++	struct net_device *dev;
++	unsigned int users;
++	bool suspended;
++	bool gone;
++	bool dead;			/* table engine stopped responding */
++	bool started;
++
++	struct hnat_topology topo;
++	u32 zone_ports[HNAT_ZONES];
++	struct hnat_saved_reg saved[12];
++	unsigned int nr_saved;
++
++	DECLARE_HASHTABLE(flows, 9);
++	DECLARE_HASHTABLE(cookies, 10);
++	DECLARE_HASHTABLE(hosts, 6);
++	struct hnat_flow *by_index[HNAT_NAPT_ENTRIES];
++	struct {
++		u32 ip;
++		unsigned int refs;
++	} pub[HNAT_PUB_ENTRIES];
++	unsigned int nr_hw;
++	unsigned long retry_after;
++	bool backoff;
++
++	struct delayed_work age_work;
++	unsigned long stats[HNAT_NUM_STATS];
++	struct dentry *debugfs;
++};
++
++static LIST_HEAD(hnat_block_cb_list);
++
++static u32 hnat_read(struct ar8327_hnat *h, u32 reg)
++{
++	return h->ops->read(h->ctx, reg);
++}
++
++static void hnat_write(struct ar8327_hnat *h, u32 reg, u32 val)
++{
++	h->ops->write(h->ctx, reg, val);
++}
++
++static void hnat_rmw(struct ar8327_hnat *h, u32 reg, u32 clear, u32 set)
++{
++	hnat_write(h, reg, (hnat_read(h, reg) & ~clear) | set);
++}
++
++static int hnat_reject(struct ar8327_hnat *h, enum hnat_stat why, int err)
++{
++	h->stats[why]++;
++	return err;
++}
++
++/* ---- table engine ---- */
++
++/*
++ * A timed-out operation may still complete. Stop forwarding before releasing
++ * any next hops, then let the outer caller discard all software state after
++ * it has finished using the current flow. Never poll a failed engine again.
++ */
++static int hnat_tbl_fail(struct ar8327_hnat *h, int err)
++{
++	hnat_rmw(h, HNAT_REG_MODULE_EN,
++		 HNAT_MODULE_EN_L3 | HNAT_MODULE_EN_ACL, 0);
++	h->dead = true;
++	pr_err("ar8327-hnat: table engine error %d, offload disabled\n", err);
++	return hnat_reject(h, HNAT_REJ_HW, err);
++}
++
++static int hnat_tbl_wait(struct ar8327_hnat *h)
++{
++	int i;
++
++	for (i = 0; i < 1000; i++) {
++		if (!(hnat_read(h, HNAT_REG_TBL_CMD) & HNAT_TBL_BUSY))
++			return 0;
++		usleep_range(20, 40);
++	}
++
++	return hnat_tbl_fail(h, -ETIMEDOUT);
++}
++
++/*
++ * Run one command. @cmd holds the qualifiers and start index, @w the entry or
++ * NULL if the operation needs none. Returns the entry index or -errno.
++ */
++static int hnat_tbl_cmd(struct ar8327_hnat *h, u32 table, u32 op, u32 cmd,
++			const u32 *w)
++{
++	int i, err;
++	u32 val;
++
++	if (h->dead)
++		return -EIO;
++
++	err = hnat_tbl_wait(h);
++	if (err)
++		return err;
++
++	if (w)
++		for (i = 0; i < HNAT_TBL_WORDS; i++)
++			hnat_write(h, HNAT_REG_TBL_DATA(i), w[i]);
++
++	hnat_write(h, HNAT_REG_TBL_CMD, cmd);
++	hnat_write(h, HNAT_REG_TBL_CMD, cmd | HNAT_TBL_BUSY |
++		   FIELD_PREP(HNAT_TBL_SEL, table) |
++		   FIELD_PREP(HNAT_TBL_OP, op));
++
++	err = hnat_tbl_wait(h);
++	if (err)
++		return err;
++
++	if (table == HNAT_TBL_NAPT && op == HNAT_OP_FLUSH)
++		msleep(20);
++
++	/* the result is only reliable when read again after busy cleared */
++	val = hnat_read(h, HNAT_REG_TBL_CMD);
++	if (!(val & HNAT_TBL_OK)) {
++		if (op == HNAT_OP_DEL || op == HNAT_OP_FLUSH)
++			return hnat_tbl_fail(h, -EIO);
++		return op == HNAT_OP_ADD ? -ENOSPC : -ENOENT;
++	}
++
++	return FIELD_GET(HNAT_TBL_INDEX, val);
++}
++
++static void hnat_tbl_result(struct ar8327_hnat *h, u32 *w)
++{
++	int i;
++
++	for (i = 0; i < HNAT_TBL_WORDS; i++)
++		w[i] = hnat_read(h, HNAT_REG_TBL_DATA(i));
++}
++
++static void hnat_napt_words(const struct hnat_flow *flow, u32 *w)
++{
++	const struct hnat_key *k = &flow->key;
++	u32 proto = k->proto == IPPROTO_TCP ? HNAT_NAPT_PROTO_TCP :
++					      HNAT_NAPT_PROTO_UDP;
++
++	memset(w, 0, HNAT_TBL_WORDS * sizeof(*w));
++	w[0] = k->remote_ip;
++	w[1] = FIELD_PREP(HNAT_NAPT1_PRIV_PORT, k->priv_port) |
++	       FIELD_PREP(HNAT_NAPT1_REMOTE_PORT, k->remote_port);
++	w[2] = FIELD_PREP(HNAT_NAPT2_PRIV_IP_LO, k->priv_ip & 0xfff) |
++	       FIELD_PREP(HNAT_NAPT2_PUB_IDX, flow->pub) |
++	       FIELD_PREP(HNAT_NAPT2_PUB_PORT, k->pub_port);
++	w[3] = HNAT_NAPT3_CNT_EN |
++	       FIELD_PREP(HNAT_NAPT3_CNT_IDX, k->priv_port % HNAT_COUNTERS) |
++	       FIELD_PREP(HNAT_NAPT3_PROTO, proto) |
++	       FIELD_PREP(HNAT_NAPT3_ACTION, HNAT_ACTION_FORWARD) |
++	       FIELD_PREP(HNAT_NAPT3_PRIV_IP_HI, k->priv_ip >> 12);
++	w[4] = FIELD_PREP(HNAT_NAPT4_AGE, HNAT_NAPT_AGE_FRESH);
++}
++
++/* ---- host entries (next hops) ---- */
++
++static int hnat_host_write(struct ar8327_hnat *h, struct hnat_host *host,
++			   enum hnat_zone_id zone)
++{
++	u32 w[HNAT_TBL_WORDS] = {};
++	int idx;
++
++	w[0] = host->ip;
++	w[4] = get_unaligned_be32(host->mac + 2);
++	/* one VLAN per interface entry, so the VLAN offset part is always 0 */
++	w[5] = FIELD_PREP(HNAT_HOST5_PORT, host->port) |
++	       FIELD_PREP(HNAT_HOST5_INTF, zone) |
++	       FIELD_PREP(HNAT_HOST5_MAC01, get_unaligned_be16(host->mac));
++	w[6] = FIELD_PREP(HNAT_HOST6_AGE, HNAT_HOST_AGE_STATIC) |
++	       FIELD_PREP(HNAT_HOST6_ACTION, HNAT_ACTION_FORWARD);
++
++	idx = hnat_tbl_cmd(h, HNAT_TBL_HOST, HNAT_OP_ADD, 0, w);
++	if (idx < 0)
++		return idx;
++
++	host->index = idx;
++	return 0;
++}
++
++static void hnat_host_erase(struct ar8327_hnat *h, struct hnat_host *host)
++{
++	u32 w[HNAT_TBL_WORDS] = { host->ip };
++
++	hnat_tbl_cmd(h, HNAT_TBL_HOST, HNAT_OP_DEL, 0, w);
++}
++
++static struct hnat_host *hnat_host_get(struct ar8327_hnat *h, u32 ip,
++				       const u8 *mac, u8 port)
++{
++	struct hnat_host *host;
++	int err;
++
++	hash_for_each_possible(h->hosts, host, node, ip) {
++		if (host->ip != ip)
++			continue;
++
++		if (host->port != port || !ether_addr_equal(host->mac, mac)) {
++			/* the client moved, follow the newest information */
++			hnat_host_erase(h, host);
++			host->port = port;
++			ether_addr_copy(host->mac, mac);
++			err = hnat_host_write(h, host, HNAT_LAN);
++			if (err)
++				return ERR_PTR(err);
++		}
++		host->refs++;
++		return host;
++	}
++
++	host = kzalloc(sizeof(*host), GFP_KERNEL);
++	if (!host)
++		return ERR_PTR(-ENOMEM);
++
++	host->ip = ip;
++	host->port = port;
++	host->refs = 1;
++	ether_addr_copy(host->mac, mac);
++	err = hnat_host_write(h, host, HNAT_LAN);
++	if (err) {
++		kfree(host);
++		return ERR_PTR(err);
++	}
++
++	hash_add(h->hosts, &host->node, ip);
++	return host;
++}
++
++static void hnat_host_put(struct ar8327_hnat *h, struct hnat_host *host)
++{
++	if (--host->refs)
++		return;
++
++	hnat_host_erase(h, host);
++	hash_del(&host->node);
++	kfree(host);
++}
++
++/* ---- public addresses ---- */
++
++static int hnat_pub_get(struct ar8327_hnat *h, u32 ip)
++{
++	int i, free = -1;
++
++	for (i = 0; i < HNAT_PUB_ENTRIES; i++) {
++		if (h->pub[i].refs && h->pub[i].ip == ip) {
++			h->pub[i].refs++;
++			return i;
++		}
++		if (!h->pub[i].refs && free < 0)
++			free = i;
++	}
++	if (free < 0)
++		return -ENOSPC;
++
++	h->pub[free].ip = ip;
++	h->pub[free].refs = 1;
++	hnat_write(h, HNAT_REG_PUB_EDIT(free), ip);
++	hnat_write(h, HNAT_REG_PUB_OFFLOAD(free), ip);
++	hnat_rmw(h, HNAT_REG_PUB_VALID, 0, BIT(free));
++	hnat_write(h, HNAT_REG_PUB(free, 0), ip);
++	hnat_write(h, HNAT_REG_PUB(free, 1), 1);
++	return free;
++}
++
++static void hnat_pub_put(struct ar8327_hnat *h, int i)
++{
++	if (--h->pub[i].refs)
++		return;
++
++	hnat_write(h, HNAT_REG_PUB(i, 1), 0);
++	hnat_rmw(h, HNAT_REG_PUB_VALID, BIT(i), 0);
++}
++
++/* ---- ACL rules ---- */
++
++struct hnat_acl {
++	u32 val[5];
++	u32 mask[5];
++	u32 act[3];
++};
++
++static void hnat_acl_write(struct ar8327_hnat *h, int slot,
++			   const struct hnat_acl *acl)
++{
++	int i;
++
++	/* rule type 0 disables the slot while it is being changed */
++	hnat_write(h, HNAT_REG_ACL_MASK(slot, 4), 0);
++	for (i = 0; i < 3; i++)
++		hnat_write(h, HNAT_REG_ACL_ACT(slot, i), acl->act[i]);
++	for (i = 0; i < 5; i++)
++		hnat_write(h, HNAT_REG_ACL_VAL(slot, i), acl->val[i]);
++	for (i = 0; i < 5; i++)
++		hnat_write(h, HNAT_REG_ACL_MASK(slot, i), acl->mask[i]);
++}
++
++/*
++ * Every rule spans two slots: one checks that the frame is addressed to the
++ * router's MAC, the other checks the packet. That keeps bridged LAN traffic out
++ * of all rules. Two-slot rules start at an even slot and carry the action in
++ * both.
++ */
++static int hnat_acl_pair(struct ar8327_hnat *h, int slot,
++			 enum hnat_zone_id zone, struct hnat_acl *first,
++			 struct hnat_acl *second)
++{
++	u32 ports = FIELD_PREP(HNAT_ACL_VAL4_PORTS, h->zone_ports[zone]);
++
++	first->val[4] = ports;
++	first->mask[4] |= FIELD_PREP(HNAT_ACL_MASK4_SPAN, HNAT_ACL_SPAN_START);
++	second->val[4] = ports;
++	second->mask[4] |= FIELD_PREP(HNAT_ACL_MASK4_SPAN, HNAT_ACL_SPAN_END);
++
++	hnat_acl_write(h, slot, first);
++	hnat_acl_write(h, slot + 1, second);
++	return slot + 2;
++}
++
++static void hnat_acl_mac(struct ar8327_hnat *h, enum hnat_zone_id zone,
++			 struct hnat_acl *acl)
++{
++	const u8 *mac = h->topo.mac[zone];
++
++	acl->val[0] = get_unaligned_be32(mac + 2);
++	acl->mask[0] = 0xffffffff;
++	acl->val[1] = get_unaligned_be16(mac);
++	acl->mask[1] = 0xffff;
++	acl->mask[4] = FIELD_PREP(HNAT_ACL_MASK4_TYPE, HNAT_ACL_TYPE_MAC);
++}
++
++/* Bytes of the per-port match window, see hnat_window_setup() */
++#define HNAT_WIN_IP_LEN		10	/* IPv4 header bytes 0 to 9 */
++#define HNAT_WIN_L4_LEN		2	/* L4 header bytes 6 and 7 */
++
++struct hnat_window_rule {
++	u8 val[HNAT_WIN_IP_LEN + HNAT_WIN_L4_LEN];
++	u8 mask[HNAT_WIN_IP_LEN + HNAT_WIN_L4_LEN];
++};
++
++static const struct hnat_window_rule hnat_window_rules[] = {
++	/* TTL 0 or 1: the CPU has to answer */
++	{ .val[8] = 0x00, .mask[8] = 0xfe },
++	/* more fragments follow: later fragments carry no ports */
++	{ .val[6] = 0x20, .mask[6] = 0x20 },
++	/* header longer than 20 bytes: IP options */
++	{ .val[0] = 0x48, .mask[0] = 0xf8 },
++	{ .val[0] = 0x46, .mask[0] = 0xfe },
++	/* UDP without checksum: must not be updated */
++	{ .val = { [9] = IPPROTO_UDP },
++	  .mask = { [9] = 0xff, [10] = 0xff, [11] = 0xff } },
++};
++
++static void hnat_window_setup(struct ar8327_hnat *h)
++{
++	u32 ports = h->zone_ports[HNAT_LAN] | h->zone_ports[HNAT_WAN];
++	int port;
++
++	for (port = 0; port < HNAT_NUM_PORTS; port++) {
++		if (!(ports & BIT(port)))
++			continue;
++		hnat_write(h, HNAT_REG_WIN_CTRL0(port),
++			   FIELD_PREP(HNAT_WIN_L3_OFS, 0) |
++			   FIELD_PREP(HNAT_WIN_L3_LEN, HNAT_WIN_IP_LEN) |
++			   FIELD_PREP(HNAT_WIN_L4_OFS, 6) |
++			   FIELD_PREP(HNAT_WIN_L4_LEN_BITS, HNAT_WIN_L4_LEN));
++		hnat_write(h, HNAT_REG_WIN_CTRL1(port), 0);
++	}
++}
++
++static int hnat_acl_window(struct ar8327_hnat *h, int slot,
++			   enum hnat_zone_id zone,
++			   const struct hnat_window_rule *rule)
++{
++	u8 v[16] = {}, m[16] = {};
++	struct hnat_acl win = {}, mac = {};
++	int i;
++
++	memcpy(v, rule->val, sizeof(rule->val));
++	memcpy(m, rule->mask, sizeof(rule->mask));
++	for (i = 0; i < 4; i++) {
++		win.val[3 - i] = get_unaligned_be32(v + i * 4);
++		win.mask[3 - i] = get_unaligned_be32(m + i * 4);
++	}
++	win.mask[4] = FIELD_PREP(HNAT_ACL_MASK4_TYPE, HNAT_ACL_TYPE_WINDOW);
++	win.act[2] = FIELD_PREP(HNAT_ACL_ACT2_FWD, HNAT_ACL_FWD_TO_CPU);
++	hnat_acl_mac(h, zone, &mac);
++	memcpy(mac.act, win.act, sizeof(mac.act));
++	return hnat_acl_pair(h, slot, zone, &win, &mac);
++}
++
++static int hnat_acl_ip4(struct ar8327_hnat *h, int slot,
++			enum hnat_zone_id zone, struct hnat_acl *ip4)
++{
++	struct hnat_acl mac = {};
++
++	hnat_acl_mac(h, zone, &mac);
++	memcpy(mac.act, ip4->act, sizeof(mac.act));
++	/* port fields use mask matching, the masks themselves stay 0 */
++	ip4->mask[3] |= HNAT_ACL_IP4_MASK3_PORTS;
++	ip4->mask[4] = FIELD_PREP(HNAT_ACL_MASK4_TYPE, HNAT_ACL_TYPE_IP4);
++	return hnat_acl_pair(h, slot, zone, &mac, ip4);
++}
++
++/* Packets the switch must leave to the CPU even if a session matches */
++static int hnat_acl_punt(struct ar8327_hnat *h, int slot,
++			 enum hnat_zone_id zone)
++{
++	static const u8 tcp_ctrl[] = { 0x01, 0x02, 0x04 };	/* FIN SYN RST */
++	const u32 to_cpu = FIELD_PREP(HNAT_ACL_ACT2_FWD, HNAT_ACL_FWD_TO_CPU);
++	/*
++	 * Destinations inside the LAN: the router itself or hairpin traffic on
++	 * the LAN side, attempts to bypass the firewall on the WAN side.
++	 */
++	struct hnat_acl local = {
++		.val[0] = h->topo.lan_net,
++		.mask[0] = h->topo.lan_mask,
++		.act[2] = to_cpu,
++	};
++	/* Nobody may address the gateway's host entry directly */
++	struct hnat_acl key = {
++		.val[0] = HNAT_GATEWAY_KEY,
++		.mask[0] = 0xffffffff,
++		.act[2] = to_cpu,
++	};
++	int i;
++
++	for (i = 0; i < ARRAY_SIZE(hnat_window_rules); i++)
++		slot = hnat_acl_window(h, slot, zone, &hnat_window_rules[i]);
++
++	slot = hnat_acl_ip4(h, slot, zone, &local);
++	slot = hnat_acl_ip4(h, slot, zone, &key);
++
++	for (i = 0; i < ARRAY_SIZE(tcp_ctrl); i++) {
++		u32 flag = FIELD_PREP(HNAT_ACL_IP4_TCP_FLAGS, tcp_ctrl[i]);
++		struct hnat_acl ip4 = {
++			.val[2] = IPPROTO_TCP,
++			.mask[2] = 0xff,
++			.val[3] = flag,
++			.mask[3] = flag,
++			.act[2] = to_cpu,
++		};
++
++		slot = hnat_acl_ip4(h, slot, zone, &ip4);
++	}
++
++	return slot;
++}
++
++static void hnat_acl_setup(struct ar8327_hnat *h, u16 gateway)
++{
++	static const u8 protos[] = { IPPROTO_TCP, IPPROTO_UDP };
++	int i, slot;
++
++	slot = hnat_acl_punt(h, 0, HNAT_LAN);
++	slot = hnat_acl_punt(h, slot, HNAT_WAN);
++
++	/*
++	 * TCP and UDP from LAN clients uses the gateway's host entry. Anything
++	 * else has no next hop and therefore stays with the CPU.
++	 */
++	for (i = 0; i < ARRAY_SIZE(protos); i++) {
++		struct hnat_acl ip4 = {
++			.val[1] = h->topo.lan_net,
++			.mask[1] = h->topo.lan_mask,
++			.val[2] = protos[i],
++			.mask[2] = 0xff,
++			.act[1] = HNAT_ACL_ACT1_HOST_EN |
++				  FIELD_PREP(HNAT_ACL_ACT1_HOST_IDX, gateway),
++		};
++
++		slot = hnat_acl_ip4(h, slot, HNAT_LAN, &ip4);
++	}
++
++	for (; slot < HNAT_ACL_SLOTS; slot++)
++		hnat_write(h, HNAT_REG_ACL_MASK(slot, 4), 0);
++}
++
++/* ---- global setup ---- */
++
++static void hnat_save(struct ar8327_hnat *h, u32 reg, u32 clear, u32 set)
++{
++	u32 val = hnat_read(h, reg);
++
++	if (!WARN_ON(h->nr_saved >= ARRAY_SIZE(h->saved))) {
++		h->saved[h->nr_saved].reg = reg;
++		h->saved[h->nr_saved++].val = val;
++	}
++	hnat_write(h, reg, (val & ~clear) | set);
++}
++
++static void hnat_intf_write(struct ar8327_hnat *h, enum hnat_zone_id zone)
++{
++	const u8 *mac = h->topo.mac[zone];
++	u16 vid = h->topo.vid[zone];
++	u32 w[3];
++	int i;
++
++	w[0] = get_unaligned_be32(mac + 2);
++	w[1] = FIELD_PREP(HNAT_INTF1_VID_HI_LO, vid & 0xf) |
++	       FIELD_PREP(HNAT_INTF1_VID_LOW, vid) |
++	       FIELD_PREP(HNAT_INTF1_MAC01, get_unaligned_be16(mac));
++	w[2] = HNAT_INTF2_IP4_ROUTE |
++	       FIELD_PREP(HNAT_INTF2_VID_HI_HI, vid >> 4);
++
++	for (i = 0; i < 2; i++)
++		hnat_write(h, HNAT_REG_INTF_EDIT(zone, i), w[i]);
++	for (i = 0; i < 3; i++)
++		hnat_write(h, HNAT_REG_INTF(zone, i), w[i]);
++}
++
++static void hnat_tables_clear(struct ar8327_hnat *h)
++{
++	int i;
++
++	hnat_tbl_cmd(h, HNAT_TBL_NAPT, HNAT_OP_FLUSH, 0, NULL);
++	hnat_tbl_cmd(h, HNAT_TBL_NAT, HNAT_OP_FLUSH, 0, NULL);
++	hnat_tbl_cmd(h, HNAT_TBL_HOST, HNAT_OP_FLUSH, 0, NULL);
++
++	for (i = 0; i < HNAT_INTF_ENTRIES; i++)
++		hnat_write(h, HNAT_REG_INTF(i, 2), 0);
++	for (i = 0; i < HNAT_PUB_ENTRIES; i++)
++		hnat_write(h, HNAT_REG_PUB(i, 1), 0);
++	hnat_write(h, HNAT_REG_PUB_VALID, 0);
++}
++
++static void hnat_stop(struct ar8327_hnat *h)
++{
++	int i;
++
++	if (!h->started)
++		return;
++
++	hnat_rmw(h, HNAT_REG_MODULE_EN,
++		 HNAT_MODULE_EN_L3 | HNAT_MODULE_EN_ACL, 0);
++	hnat_tables_clear(h);
++	for (i = 0; i < HNAT_ACL_SLOTS; i++)
++		hnat_write(h, HNAT_REG_ACL_MASK(i, 4), 0);
++	while (h->nr_saved) {
++		h->nr_saved--;
++		hnat_write(h, h->saved[h->nr_saved].reg,
++			   h->saved[h->nr_saved].val);
++	}
++	h->started = false;
++	h->stats[HNAT_STAT_RESET]++;
++}
++
++static int hnat_start(struct ar8327_hnat *h, const struct hnat_topology *topo)
++{
++	struct hnat_host gw = { .ip = HNAT_GATEWAY_KEY, .port = topo->gw_port };
++	u32 tagged[HNAT_ZONES], eg = HNAT_ROUTER_EG_TAG(HNAT_CPU_PORT);
++	int zone, port, err;
++
++	for (zone = 0; zone < HNAT_ZONES; zone++) {
++		h->zone_ports[zone] = h->ops->vlan_ports(h->ctx, topo->vid[zone],
++							 &tagged[zone]);
++		if (!h->zone_ports[zone])
++			return hnat_reject(h, HNAT_REJ_VLAN, -EOPNOTSUPP);
++	}
++	if (h->zone_ports[HNAT_LAN] & h->zone_ports[HNAT_WAN])
++		return hnat_reject(h, HNAT_REJ_VLAN, -EOPNOTSUPP);
++
++	h->topo = *topo;
++	h->started = true;
++
++	hnat_rmw(h, HNAT_REG_MODULE_EN,
++		 HNAT_MODULE_EN_L3 | HNAT_MODULE_EN_ACL, 0);
++	hnat_tables_clear(h);
++	if (h->dead)
++		return -EIO;
++
++	/* next hops are managed here, never learned from ARP */
++	hnat_save(h, HNAT_REG_ARP_LEARN, ~0, 0);
++	/* frames without a session belong to the CPU */
++	hnat_save(h, HNAT_REG_FWD_CTRL0, HNAT_FWD_CTRL0_NAT_MISS_DROP, 0);
++	/* private destinations arriving on the WAN side are not routed */
++	hnat_save(h, HNAT_REG_VLAN_TRANS, 0, HNAT_VLAN_TRANS_NET_ISO);
++	hnat_save(h, HNAT_REG_PKT_CTRL, 0,
++		  HNAT_PKT_CTRL_CPU_VID_EN | HNAT_PKT_CTRL_RTD_PPPOE_EN);
++
++	for (port = 0; port < HNAT_NUM_PORTS; port += 2) {
++		u32 clear = 0, set = 0;
++		int i;
++
++		for (i = 0; i < 2; i++) {
++			for (zone = 0; zone < HNAT_ZONES; zone++) {
++				if (!(h->zone_ports[zone] & BIT(port + i)))
++					continue;
++				clear |= 0xfffU << (i * 16);
++				set |= (u32)topo->vid[zone] << (i * 16);
++				if (tagged[zone] & BIT(port + i))
++					eg |= HNAT_ROUTER_EG_TAG(port + i);
++			}
++		}
++		hnat_save(h, HNAT_REG_ROUTER_DEFV(port), clear, set);
++	}
++	hnat_save(h, HNAT_REG_ROUTER_EG, ~0, eg);
++	hnat_save(h, HNAT_REG_NAT_CTRL, ~0, HNAT_NAT_CTRL_INIT);
++	hnat_save(h, HNAT_REG_ROUTER_CTRL, HNAT_ROUTER_CTRL_LOCK,
++		  FIELD_PREP(HNAT_ROUTER_CTRL_LOCK, 1) |
++		  HNAT_ROUTER_CTRL_AGE_MODE | HNAT_ROUTER_CTRL_EN);
++	hnat_write(h, HNAT_REG_LAN_ADDR, topo->lan_net);
++	hnat_write(h, HNAT_REG_LAN_MASK, topo->lan_mask);
++
++	hnat_window_setup(h);
++	hnat_intf_write(h, HNAT_LAN);
++	hnat_intf_write(h, HNAT_WAN);
++
++	ether_addr_copy(gw.mac, topo->gw_mac);
++	err = hnat_host_write(h, &gw, HNAT_WAN);
++	if (err) {
++		hnat_stop(h);
++		return hnat_reject(h, HNAT_REJ_HW, err);
++	}
++
++	hnat_acl_setup(h, gw.index);
++	hnat_rmw(h, HNAT_REG_MODULE_EN, 0,
++		 HNAT_MODULE_EN_L3 | HNAT_MODULE_EN_ACL);
++	return h->dead ? -EIO : 0;
++}
++
++/* ---- flows ---- */
++
++static u32 hnat_key_hash(const struct hnat_key *key)
++{
++	return jhash(key, sizeof(*key), 0);
++}
++
++static struct hnat_flow *hnat_flow_find(struct ar8327_hnat *h,
++					const struct hnat_key *key)
++{
++	struct hnat_flow *flow;
++
++	hash_for_each_possible(h->flows, flow, node, hnat_key_hash(key))
++		if (!memcmp(&flow->key, key, sizeof(*key)))
++			return flow;
++	return NULL;
++}
++
++static struct hnat_half *hnat_half_find(struct ar8327_hnat *h,
++					unsigned long cookie)
++{
++	struct hnat_half *half;
++
++	hash_for_each_possible(h->cookies, half, node, cookie)
++		if (half->cookie == cookie)
++			return half;
++	return NULL;
++}
++
++static void hnat_flow_free(struct hnat_flow *flow)
++{
++	int i;
++
++	for (i = 0; i < HNAT_DIRS; i++)
++		if (flow->half[i].used)
++			hash_del(&flow->half[i].node);
++	hash_del(&flow->node);
++	kfree(flow);
++}
++
++/* Remove a flow from the hardware and forget it */
++static void hnat_flow_drop(struct ar8327_hnat *h, struct hnat_flow *flow)
++{
++	u32 w[HNAT_TBL_WORDS];
++
++	if (flow->in_hw) {
++		hnat_napt_words(flow, w);
++		hnat_tbl_cmd(h, HNAT_TBL_NAPT, HNAT_OP_DEL, 0, w);
++		h->by_index[flow->index] = NULL;
++		h->nr_hw--;
++		h->stats[HNAT_STAT_REMOVED]++;
++		hnat_pub_put(h, flow->pub);
++		hnat_host_put(h, flow->host);
++	}
++
++	hnat_flow_free(flow);
++}
++
++/*
++ * Forget everything and return the switch to plain bridging. hnat_stop() clears
++ * the tables at once, deleting a thousand entries over MDIO would take seconds.
++ */
++static void hnat_reset(struct ar8327_hnat *h)
++{
++	struct hnat_flow *flow;
++	struct hnat_host *host;
++	struct hlist_node *tmp;
++	int i;
++
++	h->stats[HNAT_STAT_REMOVED] += h->nr_hw;
++	h->nr_hw = 0;
++	h->backoff = false;
++	memset(h->by_index, 0, sizeof(h->by_index));
++	memset(h->pub, 0, sizeof(h->pub));
++	hash_for_each_safe(h->flows, i, tmp, flow, node)
++		hnat_flow_free(flow);
++	hash_for_each_safe(h->hosts, i, tmp, host, node) {
++		hash_del(&host->node);
++		kfree(host);
++	}
++	hnat_stop(h);
++}
++
++static int hnat_flow_install(struct ar8327_hnat *h, struct hnat_flow *flow)
++{
++	const struct hnat_rule *out = &flow->half[HNAT_OUT].rule;
++	const struct hnat_rule *in = &flow->half[HNAT_IN].rule;
++	struct hnat_topology topo = {};
++	u32 w[HNAT_TBL_WORDS];
++	struct hnat_host *host;
++	int port, pub, idx, err;
++
++	if (out->vid_in != in->vid_out || out->vid_out != in->vid_in ||
++	    out->vid_in == out->vid_out)
++		return hnat_reject(h, HNAT_REJ_VLAN, -EOPNOTSUPP);
++
++	topo.vid[HNAT_LAN] = out->vid_in;
++	topo.vid[HNAT_WAN] = out->vid_out;
++	ether_addr_copy(topo.mac[HNAT_LAN], in->smac);
++	ether_addr_copy(topo.mac[HNAT_WAN], out->smac);
++	ether_addr_copy(topo.gw_mac, out->dmac);
++
++	topo.lan_mask = h->ops->lan_mask(h->ctx, h->dev, topo.vid[HNAT_LAN],
++					 flow->key.priv_ip);
++	if (!topo.lan_mask)
++		return hnat_reject(h, HNAT_REJ_SUBNET, -EOPNOTSUPP);
++	topo.lan_net = flow->key.priv_ip & topo.lan_mask;
++
++	port = h->ops->find_port(h->ctx, out->dmac, topo.vid[HNAT_WAN]);
++	if (port <= HNAT_CPU_PORT)
++		return hnat_reject(h, HNAT_REJ_PORT, -EOPNOTSUPP);
++	topo.gw_port = port;
++
++	port = h->ops->find_port(h->ctx, in->dmac, topo.vid[HNAT_LAN]);
++	if (port <= HNAT_CPU_PORT)
++		return hnat_reject(h, HNAT_REJ_PORT, -EOPNOTSUPP);
++
++	if (!h->started || memcmp(&h->topo, &topo, sizeof(topo))) {
++		if (h->nr_hw)
++			return hnat_reject(h, HNAT_REJ_TOPOLOGY, -EBUSY);
++		hnat_stop(h);
++		if (h->dead)
++			return -EIO;
++		err = hnat_start(h, &topo);
++		if (err)
++			return err;
++	}
++
++	host = hnat_host_get(h, flow->key.priv_ip, in->dmac, port);
++	if (IS_ERR(host))
++		return hnat_reject(h, HNAT_REJ_FULL, PTR_ERR(host));
++
++	pub = hnat_pub_get(h, flow->key.pub_ip);
++	if (pub < 0) {
++		hnat_host_put(h, host);
++		return hnat_reject(h, HNAT_REJ_FULL, pub);
++	}
++	flow->pub = pub;
++	flow->host = host;
++
++	hnat_napt_words(flow, w);
++	idx = hnat_tbl_cmd(h, HNAT_TBL_NAPT, HNAT_OP_ADD, 0, w);
++	if (idx < 0) {
++		hnat_pub_put(h, pub);
++		hnat_host_put(h, host);
++		h->backoff = true;
++		h->retry_after = jiffies + HNAT_ADD_BACKOFF;
++		return hnat_reject(h, HNAT_REJ_FULL, idx);
++	}
++
++	/* overwriting is disabled, so the slot must have been free */
++	if (WARN_ON_ONCE(h->by_index[idx]))
++		hnat_flow_drop(h, h->by_index[idx]);
++	h->by_index[idx] = flow;
++	flow->index = idx;
++	flow->in_hw = true;
++	h->nr_hw++;
++	h->stats[HNAT_STAT_ADDED]++;
++	/* Further inserts must not move an already scheduled scan. */
++	queue_delayed_work(system_power_efficient_wq, &h->age_work,
++			   HNAT_AGE_INTERVAL);
++	return 0;
++}
++
++/*
++ * The flowtable builds MAC rewrites as host-order words. Offset 4 holds the end
++ * of the destination and the start of the source; which half is meant follows
++ * from the numeric mask, not from byte positions, so that this also works on
++ * big endian.
++ */
++static int hnat_parse_eth(const struct flow_action_entry *act,
++			  struct hnat_rule *r)
++{
++	u32 val = act->mangle.val;
++	u16 half;
++
++	switch (act->mangle.offset) {
++	case 0:
++		memcpy(r->dmac, &val, 4);
++		return 0;
++	case 4:
++		if (act->mangle.mask == 0x0000ffff) {
++			half = val >> 16;
++			memcpy(r->smac, &half, 2);
++			return 0;
++		}
++		if (act->mangle.mask == 0xffff0000) {
++			half = val;
++			memcpy(r->dmac + 4, &half, 2);
++			return 0;
++		}
++		return -EOPNOTSUPP;
++	case 8:
++		memcpy(r->smac + 2, &val, 4);
++		return 0;
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++
++static int hnat_parse(struct ar8327_hnat *h, struct flow_cls_offload *f,
++		      struct hnat_rule *r)
++{
++	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
++	u32 src, dst, new_src = 0, new_dst = 0;
++	u16 sport, dport, new_sport = 0, new_dport = 0;
++	bool src_ip = false, dst_ip = false, src_port = false, dst_port = false;
++	const struct flow_action_entry *act;
++	struct flow_match_ipv4_addrs addrs;
++	struct flow_match_control control;
++	struct flow_match_basic basic;
++	struct flow_match_ports ports;
++	struct flow_match_meta meta;
++	struct flow_match_vlan vlan;
++	bool redirect = false, push = false;
++	int i;
++
++	memset(r, 0, sizeof(*r));
++
++	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META) ||
++	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CONTROL) ||
++	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_BASIC) ||
++	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IPV4_ADDRS) ||
++	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS))
++		return hnat_reject(h, HNAT_REJ_MATCH, -EOPNOTSUPP);
++
++	flow_rule_match_meta(rule, &meta);
++	flow_rule_match_control(rule, &control);
++	flow_rule_match_basic(rule, &basic);
++	if (meta.key->ingress_ifindex != h->dev->ifindex ||
++	    control.key->addr_type != FLOW_DISSECTOR_KEY_IPV4_ADDRS ||
++	    flow_rule_has_control_flags(control.mask->flags,
++					f->common.extack) ||
++	    basic.key->n_proto != htons(ETH_P_IP) ||
++	    (basic.key->ip_proto != IPPROTO_TCP &&
++	     basic.key->ip_proto != IPPROTO_UDP))
++		return hnat_reject(h, HNAT_REJ_MATCH, -EOPNOTSUPP);
++
++	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_VLAN) ||
++	    flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CVLAN))
++		return hnat_reject(h, HNAT_REJ_VLAN, -EOPNOTSUPP);
++	flow_rule_match_vlan(rule, &vlan);
++	if (vlan.key->vlan_tpid != htons(ETH_P_8021Q))
++		return hnat_reject(h, HNAT_REJ_VLAN, -EOPNOTSUPP);
++	r->vid_in = vlan.key->vlan_id;
++
++	flow_rule_match_ipv4_addrs(rule, &addrs);
++	flow_rule_match_ports(rule, &ports);
++	src = ntohl(addrs.key->src);
++	dst = ntohl(addrs.key->dst);
++	sport = ntohs(ports.key->src);
++	dport = ntohs(ports.key->dst);
++
++	flow_action_for_each(i, act, &rule->action) {
++		u32 val, mask;
++
++		switch (act->id) {
++		case FLOW_ACTION_MANGLE:
++			break;
++		case FLOW_ACTION_REDIRECT:
++			if (act->dev != h->dev)
++				return hnat_reject(h, HNAT_REJ_PORT,
++						   -EOPNOTSUPP);
++			redirect = true;
++			continue;
++		case FLOW_ACTION_VLAN_PUSH:
++			if (push || act->vlan.proto != htons(ETH_P_8021Q))
++				return hnat_reject(h, HNAT_REJ_VLAN,
++						   -EOPNOTSUPP);
++			r->vid_out = act->vlan.vid;
++			push = true;
++			continue;
++		case FLOW_ACTION_VLAN_POP:
++		case FLOW_ACTION_CSUM:
++		case FLOW_ACTION_PRIORITY:
++			continue;
++		default:
++			return hnat_reject(h, HNAT_REJ_ACTION, -EOPNOTSUPP);
++		}
++
++		val = ntohl((__force __be32)act->mangle.val);
++		mask = ~ntohl((__force __be32)act->mangle.mask);
++
++		switch (act->mangle.htype) {
++		case FLOW_ACT_MANGLE_HDR_TYPE_ETH:
++			if (hnat_parse_eth(act, r))
++				return hnat_reject(h, HNAT_REJ_ACTION,
++						   -EOPNOTSUPP);
++			break;
++		case FLOW_ACT_MANGLE_HDR_TYPE_IP4:
++			if (act->mangle.offset ==
++			    offsetof(struct iphdr, saddr)) {
++				new_src = val;
++				src_ip = true;
++			} else if (act->mangle.offset ==
++				   offsetof(struct iphdr, daddr)) {
++				new_dst = val;
++				dst_ip = true;
++			} else {
++				return hnat_reject(h, HNAT_REJ_ACTION,
++						   -EOPNOTSUPP);
++			}
++			break;
++		case FLOW_ACT_MANGLE_HDR_TYPE_TCP:
++		case FLOW_ACT_MANGLE_HDR_TYPE_UDP:
++			if (act->mangle.offset == 0 && mask == 0xffff0000) {
++				new_sport = val >> 16;
++				src_port = true;
++			} else if (act->mangle.offset == 0 && mask == 0xffff) {
++				new_dport = val;
++				dst_port = true;
++			} else {
++				return hnat_reject(h, HNAT_REJ_ACTION,
++						   -EOPNOTSUPP);
++			}
++			break;
++		default:
++			return hnat_reject(h, HNAT_REJ_ACTION, -EOPNOTSUPP);
++		}
++	}
++
++	if (!redirect || !is_valid_ether_addr(r->smac) ||
++	    !is_valid_ether_addr(r->dmac))
++		return hnat_reject(h, HNAT_REJ_ACTION, -EOPNOTSUPP);
++	if (!push)
++		return hnat_reject(h, HNAT_REJ_VLAN, -EOPNOTSUPP);
++
++	r->key.proto = basic.key->ip_proto;
++	if (src_ip && src_port && !dst_ip && !dst_port) {
++		r->dir = HNAT_OUT;
++		r->key.priv_ip = src;
++		r->key.priv_port = sport;
++		r->key.remote_ip = dst;
++		r->key.remote_port = dport;
++		r->key.pub_ip = new_src;
++		r->key.pub_port = new_sport;
++	} else if (dst_ip && dst_port && !src_ip && !src_port) {
++		r->dir = HNAT_IN;
++		r->key.priv_ip = new_dst;
++		r->key.priv_port = new_dport;
++		r->key.remote_ip = src;
++		r->key.remote_port = sport;
++		r->key.pub_ip = dst;
++		r->key.pub_port = dport;
++	} else {
++		return hnat_reject(h, HNAT_REJ_NAT, -EOPNOTSUPP);
++	}
++	return 0;
++}
++
++static int hnat_flow_replace(struct ar8327_hnat *h, struct flow_cls_offload *f)
++{
++	struct hnat_flow *flow;
++	struct hnat_half *half;
++	struct hnat_rule rule;
++	int err;
++
++	if (h->suspended)
++		return -EBUSY;
++
++	if (h->backoff) {
++		if (time_before(jiffies, h->retry_after))
++			return hnat_reject(h, HNAT_REJ_BACKOFF, -EBUSY);
++		h->backoff = false;
++	}
++
++	err = hnat_parse(h, f, &rule);
++	if (err)
++		return err;
++
++	/*
++	 * A flow is offered again whenever some of its packets pass the CPU.
++	 * Keep it if nothing changed.
++	 */
++	half = hnat_half_find(h, f->cookie);
++	if (half) {
++		if (half->flow->in_hw &&
++		    !memcmp(&half->rule, &rule, sizeof(rule)))
++			return 0;
++		hnat_flow_drop(h, half->flow);
++	}
++
++	flow = hnat_flow_find(h, &rule.key);
++	if (flow && flow->half[rule.dir].used) {
++		hnat_flow_drop(h, flow);
++		flow = NULL;
++	}
++	if (!flow) {
++		flow = kzalloc(sizeof(*flow), GFP_KERNEL);
++		if (!flow)
++			return -ENOMEM;
++		flow->key = rule.key;
++		hash_add(h->flows, &flow->node, hnat_key_hash(&flow->key));
++	}
++
++	half = &flow->half[rule.dir];
++	half->flow = flow;
++	half->cookie = f->cookie;
++	half->rule = rule;
++	half->used = true;
++	hash_add(h->cookies, &half->node, half->cookie);
++
++	/*
++	 * Netfilter counts any successful direction as hardware offload.
++	 * Keep this half for the reverse rule without claiming success yet.
++	 */
++	if (!flow->half[!rule.dir].used)
++		return -EAGAIN;
++
++	err = hnat_flow_install(h, flow);
++	if (err)
++		hnat_flow_drop(h, flow);
++	return err;
++}
++
++static int hnat_flow_destroy(struct ar8327_hnat *h, struct flow_cls_offload *f)
++{
++	struct hnat_half *half = hnat_half_find(h, f->cookie);
++
++	if (!half)
++		return -ENOENT;
++
++	hnat_flow_drop(h, half->flow);
++	return 0;
++}
++
++/*
++ * There is no per-connection counter. An entry that is still present has seen
++ * traffic within the hardware ageing time, which is what the flowtable needs to
++ * keep the connection alive.
++ */
++static int hnat_flow_stats(struct ar8327_hnat *h, struct flow_cls_offload *f)
++{
++	struct hnat_half *half = hnat_half_find(h, f->cookie);
++
++	if (!half || !half->flow->in_hw)
++		return -ENOENT;
++
++	flow_stats_update(&f->stats, 0, 0, 0, jiffies,
++			  FLOW_ACTION_HW_STATS_DELAYED);
++	return 0;
++}
++
++int ar8327_hnat_flow_cmd(struct ar8327_hnat *h, struct flow_cls_offload *f)
++{
++	int err;
++
++	mutex_lock(&h->lock);
++	if (h->gone || !h->dev) {
++		err = -ENODEV;
++		goto out;
++	}
++
++	if (h->dead) {
++		err = -EIO;
++		goto out;
++	}
++
++	switch (f->command) {
++	case FLOW_CLS_REPLACE:
++		err = hnat_flow_replace(h, f);
++		break;
++	case FLOW_CLS_DESTROY:
++		err = hnat_flow_destroy(h, f);
++		break;
++	case FLOW_CLS_STATS:
++		err = hnat_flow_stats(h, f);
++		break;
++	default:
++		err = -EOPNOTSUPP;
++	}
++	if (h->dead) {
++		hnat_reset(h);
++		err = -EIO;
++	}
++out:
++	mutex_unlock(&h->lock);
++	return err;
++}
++EXPORT_SYMBOL_GPL(ar8327_hnat_flow_cmd);
++
++/* Drop entries the hardware marked as idle. They go back to software. */
++void ar8327_hnat_age(struct ar8327_hnat *h)
++{
++	u32 cmd = HNAT_TBL_MATCH_AGE |
++		  FIELD_PREP(HNAT_TBL_INDEX, HNAT_NAPT_ENTRIES - 1);
++	int i;
++
++	mutex_lock(&h->lock);
++	for (i = 0; i < HNAT_AGE_BATCH && h->started && h->nr_hw; i++) {
++		u32 w[HNAT_TBL_WORDS] = {};
++		int idx;
++
++		w[4] = FIELD_PREP(HNAT_NAPT4_AGE, HNAT_NAPT_AGE_EXPIRED);
++		idx = hnat_tbl_cmd(h, HNAT_TBL_NAPT, HNAT_OP_NEXT, cmd, w);
++		if (idx < 0)
++			break;
++
++		if (h->by_index[idx]) {
++			h->stats[HNAT_STAT_AGED]++;
++			hnat_flow_drop(h, h->by_index[idx]);
++		} else {
++			/* not ours, remove it by its own key */
++			hnat_tbl_result(h, w);
++			hnat_tbl_cmd(h, HNAT_TBL_NAPT, HNAT_OP_DEL, 0, w);
++		}
++	}
++	if (h->dead)
++		hnat_reset(h);
++	else if (h->nr_hw && !h->gone)
++		mod_delayed_work(system_power_efficient_wq, &h->age_work,
++				 i == HNAT_AGE_BATCH ? HZ / 2 :
++						       HNAT_AGE_INTERVAL);
++	mutex_unlock(&h->lock);
++}
++EXPORT_SYMBOL_GPL(ar8327_hnat_age);
++
++static void hnat_age_work(struct work_struct *work)
++{
++	ar8327_hnat_age(container_of(to_delayed_work(work), struct ar8327_hnat,
++				     age_work));
++}
++
++/* ---- flowtable binding ---- */
++
++static void hnat_release(struct kref *ref)
++{
++	kfree(container_of(ref, struct ar8327_hnat, ref));
++}
++
++static int hnat_block_cb(enum tc_setup_type type, void *type_data,
++			 void *cb_priv)
++{
++	if (type != TC_SETUP_CLSFLOWER)
++		return -EOPNOTSUPP;
++
++	return ar8327_hnat_flow_cmd(cb_priv, type_data);
++}
++
++static void hnat_block_release(void *cb_priv)
++{
++	struct ar8327_hnat *h = cb_priv;
++
++	mutex_lock(&h->lock);
++	if (!--h->users) {
++		if (!h->gone)
++			hnat_reset(h);
++		h->dev = NULL;
++	}
++	mutex_unlock(&h->lock);
++	kref_put(&h->ref, hnat_release);
++}
++
++int ar8327_hnat_setup_ft(struct ar8327_hnat *h, struct net_device *dev,
++			 struct flow_block_offload *bo)
++{
++	struct flow_block_cb *block_cb;
++
++	if (bo->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
++		return -EOPNOTSUPP;
++
++	bo->driver_block_list = &hnat_block_cb_list;
++
++	switch (bo->command) {
++	case FLOW_BLOCK_BIND:
++		block_cb = flow_block_cb_lookup(bo->block, hnat_block_cb, h);
++		if (block_cb) {
++			flow_block_cb_incref(block_cb);
++			return 0;
++		}
++
++		mutex_lock(&h->lock);
++		if (h->gone || (h->dev && h->dev != dev)) {
++			mutex_unlock(&h->lock);
++			return -EOPNOTSUPP;
++		}
++		block_cb = flow_block_cb_alloc(hnat_block_cb, h, h,
++					       hnat_block_release);
++		if (IS_ERR(block_cb)) {
++			mutex_unlock(&h->lock);
++			return PTR_ERR(block_cb);
++		}
++		kref_get(&h->ref);
++		h->dev = dev;
++		h->users++;
++		mutex_unlock(&h->lock);
++
++		flow_block_cb_incref(block_cb);
++		flow_block_cb_add(block_cb, bo);
++		list_add_tail(&block_cb->driver_list, &hnat_block_cb_list);
++		return 0;
++	case FLOW_BLOCK_UNBIND:
++		block_cb = flow_block_cb_lookup(bo->block, hnat_block_cb, h);
++		if (!block_cb)
++			return -ENOENT;
++		if (!flow_block_cb_decref(block_cb)) {
++			flow_block_cb_remove(block_cb, bo);
++			list_del(&block_cb->driver_list);
++		}
++		return 0;
++	default:
++		return -EOPNOTSUPP;
++	}
++}
++EXPORT_SYMBOL_GPL(ar8327_hnat_setup_ft);
++
++/*
++ * The switch driver is about to reset or reconfigure the switch: go back to
++ * plain bridging. Flows return by themselves, because the flowtable offers them
++ * again when it sees their packets.
++ */
++void ar8327_hnat_suspend(struct ar8327_hnat *h)
++{
++	if (!h)
++		return;
++
++	mutex_lock(&h->lock);
++	h->suspended = true;
++	hnat_reset(h);
++	h->dead = false;
++	mutex_unlock(&h->lock);
++}
++EXPORT_SYMBOL_GPL(ar8327_hnat_suspend);
++
++void ar8327_hnat_resume(struct ar8327_hnat *h)
++{
++	if (!h)
++		return;
++
++	mutex_lock(&h->lock);
++	h->suspended = false;
++	mutex_unlock(&h->lock);
++}
++EXPORT_SYMBOL_GPL(ar8327_hnat_resume);
++
++/* ---- debugfs ---- */
++
++static int hnat_entries_show(struct seq_file *s, void *unused)
++{
++	struct ar8327_hnat *h = s->private;
++	u32 w[HNAT_TBL_WORDS];
++	int i, idx;
++
++	seq_puts(s, "index proto private -> public : remote, next hops, age\n");
++	mutex_lock(&h->lock);
++	for (i = 0; i < HNAT_NAPT_ENTRIES; i++) {
++		struct hnat_flow *flow = h->by_index[i];
++		const struct hnat_key *k;
++		__be32 priv, pub, remote;
++
++		if (!flow)
++			continue;
++
++		k = &flow->key;
++		priv = htonl(k->priv_ip);
++		pub = htonl(k->pub_ip);
++		remote = htonl(k->remote_ip);
++		seq_printf(s, "%4d %s %pI4:%u -> %pI4:%u : %pI4:%u", i,
++			   k->proto == IPPROTO_TCP ? "tcp" : "udp",
++			   &priv, k->priv_port, &pub, k->pub_port,
++			   &remote, k->remote_port);
++		seq_printf(s, ", lan %pM port %u, gw %pM port %u",
++			   flow->host->mac, flow->host->port,
++			   h->topo.gw_mac, h->topo.gw_port);
++
++		hnat_napt_words(flow, w);
++		idx = hnat_tbl_cmd(h, HNAT_TBL_NAPT, HNAT_OP_SEARCH, 0, w);
++		if (h->dead) {
++			hnat_reset(h);
++			mutex_unlock(&h->lock);
++			return -EIO;
++		}
++		if (idx == i)
++			seq_printf(s, ", age %lu\n",
++				   FIELD_GET(HNAT_NAPT4_AGE,
++					     hnat_read(h, HNAT_REG_TBL_DATA(4))));
++		else
++			seq_puts(s, ", MISSING in hardware\n");
++	}
++	mutex_unlock(&h->lock);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(hnat_entries);
++
++static int hnat_status_show(struct seq_file *s, void *unused)
++{
++	struct ar8327_hnat *h = s->private;
++	int i;
++
++	mutex_lock(&h->lock);
++	seq_printf(s, "state: %s\n", h->gone ? "removed" :
++		   h->dead ? "failed" : h->started ? "routing" : "idle");
++	seq_printf(s, "entries: %u\n", h->nr_hw);
++	if (h->started) {
++		__be32 net = htonl(h->topo.lan_net);
++		__be32 mask = htonl(h->topo.lan_mask);
++
++		seq_printf(s, "entries in hardware: %lu\n",
++			   FIELD_GET(HNAT_NAPT_USED,
++				     hnat_read(h, HNAT_REG_NAPT_USED)));
++		seq_printf(s, "lan: vlan %u ports 0x%02x mac %pM net %pI4/%pI4\n",
++			   h->topo.vid[HNAT_LAN], h->zone_ports[HNAT_LAN],
++			   h->topo.mac[HNAT_LAN], &net, &mask);
++		seq_printf(s, "wan: vlan %u ports 0x%02x mac %pM gateway %pM port %u\n",
++			   h->topo.vid[HNAT_WAN], h->zone_ports[HNAT_WAN],
++			   h->topo.mac[HNAT_WAN], h->topo.gw_mac,
++			   h->topo.gw_port);
++	}
++	for (i = 0; i < HNAT_NUM_STATS; i++)
++		seq_printf(s, "%s: %lu\n", hnat_stat_names[i], h->stats[i]);
++	mutex_unlock(&h->lock);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(hnat_status);
++
++/* Raw hardware counters. Each is shared by one in eight private ports. */
++static int hnat_counters_show(struct seq_file *s, void *unused)
++{
++	struct ar8327_hnat *h = s->private;
++	int i;
++
++	seq_puts(s, "set ingress_packets ingress_bytes egress_packets egress_bytes\n");
++	mutex_lock(&h->lock);
++	for (i = 0; i < HNAT_COUNTERS && !h->gone; i++)
++		seq_printf(s, "%d %u %u %u %u\n", i,
++			   hnat_read(h, HNAT_REG_COUNTER(i, 0)),
++			   hnat_read(h, HNAT_REG_COUNTER(i, 1)),
++			   hnat_read(h, HNAT_REG_COUNTER(i, 2)),
++			   hnat_read(h, HNAT_REG_COUNTER(i, 3)));
++	mutex_unlock(&h->lock);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(hnat_counters);
++
++/* ---- lifetime ---- */
++
++struct ar8327_hnat *ar8327_hnat_create(const struct ar8327_hnat_ops *ops,
++				       void *ctx, const char *name)
++{
++	struct ar8327_hnat *h;
++	char dir[48];
++
++	h = kzalloc(sizeof(*h), GFP_KERNEL);
++	if (!h)
++		return NULL;
++
++	h->ops = ops;
++	h->ctx = ctx;
++	kref_init(&h->ref);
++	mutex_init(&h->lock);
++	hash_init(h->flows);
++	hash_init(h->cookies);
++	hash_init(h->hosts);
++	INIT_DELAYED_WORK(&h->age_work, hnat_age_work);
++
++	snprintf(dir, sizeof(dir), "hnat-%s", name);
++	h->debugfs = debugfs_create_dir(dir, NULL);
++	debugfs_create_file("status", 0400, h->debugfs, h, &hnat_status_fops);
++	debugfs_create_file("entries", 0400, h->debugfs, h, &hnat_entries_fops);
++	debugfs_create_file("counters", 0400, h->debugfs, h,
++			    &hnat_counters_fops);
++	return h;
++}
++EXPORT_SYMBOL_GPL(ar8327_hnat_create);
++
++void ar8327_hnat_destroy(struct ar8327_hnat *h)
++{
++	if (!h)
++		return;
++
++	debugfs_remove_recursive(h->debugfs);
++	mutex_lock(&h->lock);
++	hnat_reset(h);
++	h->gone = true;
++	mutex_unlock(&h->lock);
++	cancel_delayed_work_sync(&h->age_work);
++	kref_put(&h->ref, hnat_release);
++}
++EXPORT_SYMBOL_GPL(ar8327_hnat_destroy);
+diff --git a/target/linux/generic/files/drivers/net/phy/ar8327_hnat.h b/target/linux/generic/files/drivers/net/phy/ar8327_hnat.h
+new file mode 100644
+index 0000000..e510b83
+--- /dev/null
++++ b/target/linux/generic/files/drivers/net/phy/ar8327_hnat.h
+@@ -0,0 +1,180 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * AR8337/QCA8337 hardware NAPT offload
++ *
++ * Register layout reference: hw_spec.md of the ath79-qca8337-hnat project.
++ */
++#ifndef __AR8327_HNAT_H
++#define __AR8327_HNAT_H
++
++#include <linux/bits.h>
++#include <linux/types.h>
++
++/* Global registers */
++#define HNAT_REG_MODULE_EN		0x0030
++#define   HNAT_MODULE_EN_ACL		BIT(1)
++#define   HNAT_MODULE_EN_L3		BIT(2)
++#define HNAT_REG_WIN_CTRL0(_p)		(0x0218 + (_p) * 4)
++#define   HNAT_WIN_L3_OFS		GENMASK(9, 5)
++#define   HNAT_WIN_L4_OFS		GENMASK(14, 10)
++#define   HNAT_WIN_L3_LEN		GENMASK(23, 20)
++#define   HNAT_WIN_L4_LEN_BITS		GENMASK(27, 24)
++#define HNAT_REG_WIN_CTRL1(_p)		(0x0234 + (_p) * 4)
++#define HNAT_REG_VLAN_TRANS		0x0418
++#define   HNAT_VLAN_TRANS_NET_ISO	BIT(0)
++#define HNAT_REG_LAN_ADDR		0x0470
++#define HNAT_REG_LAN_MASK		0x0474
++#define HNAT_REG_FWD_CTRL0		0x0620
++#define   HNAT_FWD_CTRL0_NAT_MISS_DROP	BIT(17)
++#define HNAT_REG_PKT_CTRL		0x0c00
++#define   HNAT_PKT_CTRL_RTD_PPPOE_EN	BIT(0)
++#define   HNAT_PKT_CTRL_CPU_VID_EN	BIT(1)
++#define HNAT_REG_ROUTER_DEFV(_p)	(0x0c70 + ((_p) / 2) * 4)
++#define HNAT_REG_ROUTER_EG		0x0c80
++#define   HNAT_ROUTER_EG_TAG(_p)	(2U << ((_p) * 4))
++#define HNAT_REG_ROUTER_CTRL		0x0e00
++#define   HNAT_ROUTER_CTRL_EN		BIT(0)
++#define   HNAT_ROUTER_CTRL_AGE_MODE	BIT(1)
++#define   HNAT_ROUTER_CTRL_LOCK		GENMASK(17, 16)
++#define HNAT_REG_ARP_LEARN		0x0e0c
++#define HNAT_REG_NAT_CTRL		0x0e38
++/* NAPT and NAT on, symmetric, no overwrite, vendor ageing setup */
++#define   HNAT_NAT_CTRL_INIT		0x005f01cb
++#define HNAT_REG_NAPT_USED		0x0e44
++#define   HNAT_NAPT_USED		GENMASK(10, 0)
++
++/* Table engine shared by the NAPT, NAT and host tables */
++#define HNAT_REG_TBL_DATA(_i)		(0x0e80 + (_i) * 4)
++#define HNAT_TBL_WORDS			7
++#define HNAT_REG_TBL_CMD		0x0e58
++#define   HNAT_TBL_BUSY			BIT(31)
++#define   HNAT_TBL_MATCH_AGE		BIT(18)
++#define   HNAT_TBL_INDEX		GENMASK(17, 8)
++#define   HNAT_TBL_OK			BIT(7)
++#define   HNAT_TBL_SEL			GENMASK(5, 4)
++#define     HNAT_TBL_NAPT		0
++#define     HNAT_TBL_NAT		2
++#define     HNAT_TBL_HOST		3
++#define   HNAT_TBL_OP			GENMASK(2, 0)
++#define     HNAT_OP_FLUSH		1
++#define     HNAT_OP_ADD			2
++#define     HNAT_OP_DEL			3
++#define     HNAT_OP_NEXT		4
++#define     HNAT_OP_SEARCH		5
++
++#define HNAT_NAPT_ENTRIES		1024
++#define HNAT_HOST_ENTRIES		128
++#define HNAT_PUB_ENTRIES		16
++#define HNAT_INTF_ENTRIES		8
++#define HNAT_COUNTERS			8
++
++/* NAPT entry */
++#define HNAT_NAPT1_PRIV_PORT		GENMASK(31, 16)
++#define HNAT_NAPT1_REMOTE_PORT		GENMASK(15, 0)
++#define HNAT_NAPT2_PRIV_IP_LO		GENMASK(31, 20)
++#define HNAT_NAPT2_PUB_IDX		GENMASK(19, 16)
++#define HNAT_NAPT2_PUB_PORT		GENMASK(15, 0)
++#define HNAT_NAPT3_CNT_EN		BIT(27)
++#define HNAT_NAPT3_CNT_IDX		GENMASK(26, 24)
++#define HNAT_NAPT3_PROTO		GENMASK(23, 22)
++#define   HNAT_NAPT_PROTO_TCP		0
++#define   HNAT_NAPT_PROTO_UDP		1
++#define HNAT_NAPT3_ACTION		GENMASK(21, 20)
++#define   HNAT_ACTION_FORWARD		3
++#define HNAT_NAPT3_PRIV_IP_HI		GENMASK(19, 0)
++#define HNAT_NAPT4_AGE			GENMASK(3, 0)
++#define   HNAT_NAPT_AGE_FRESH		0xe
++#define   HNAT_NAPT_AGE_EXPIRED		1
++
++/* Host entry */
++#define HNAT_HOST5_PORT			GENMASK(30, 28)
++#define HNAT_HOST5_INTF			GENMASK(27, 16)
++#define HNAT_HOST5_MAC01		GENMASK(15, 0)
++#define HNAT_HOST6_AGE			GENMASK(14, 12)
++#define   HNAT_HOST_AGE_STATIC		7
++#define HNAT_HOST6_ACTION		GENMASK(1, 0)
++
++/* Router interfaces, each with an edit copy */
++#define HNAT_REG_INTF(_i, _w)		(0x5a900 + (_i) * 16 + (_w) * 4)
++#define HNAT_REG_INTF_EDIT(_i, _w)	(0x02000 + (_i) * 16 + (_w) * 4)
++#define   HNAT_INTF1_VID_HI_LO		GENMASK(31, 28)
++#define   HNAT_INTF1_VID_LOW		GENMASK(27, 16)
++#define   HNAT_INTF1_MAC01		GENMASK(15, 0)
++#define   HNAT_INTF2_IP4_ROUTE		BIT(8)
++#define   HNAT_INTF2_VID_HI_HI		GENMASK(7, 0)
++
++/* Public addresses, kept in three places */
++#define HNAT_REG_PUB(_i, _w)		(0x5aa00 + (_i) * 16 + (_w) * 4)
++#define HNAT_REG_PUB_EDIT(_i)		(0x02100 + (_i) * 16)
++#define HNAT_REG_PUB_OFFLOAD(_i)	(0x2f000 + (_i) * 4)
++#define HNAT_REG_PUB_VALID		0x2f040
++
++/* ACL slots */
++#define HNAT_ACL_SLOTS			96
++#define HNAT_REG_ACL_VAL(_s, _w)	(0x58000 + (_s) * 32 + (_w) * 4)
++#define HNAT_REG_ACL_MASK(_s, _w)	(0x59000 + (_s) * 32 + (_w) * 4)
++#define HNAT_REG_ACL_ACT(_s, _w)	(0x5a000 + (_s) * 16 + (_w) * 4)
++#define   HNAT_ACL_VAL4_PORTS		GENMASK(6, 0)
++#define   HNAT_ACL_MASK4_TYPE		GENMASK(2, 0)
++#define     HNAT_ACL_TYPE_MAC		1
++#define     HNAT_ACL_TYPE_IP4		2
++#define     HNAT_ACL_TYPE_WINDOW	6
++#define   HNAT_ACL_MASK4_SPAN		GENMASK(7, 6)
++#define     HNAT_ACL_SPAN_START		0
++#define     HNAT_ACL_SPAN_END		2
++#define   HNAT_ACL_IP4_MASK3_PORTS	GENMASK(17, 16)
++#define   HNAT_ACL_IP4_TCP_FLAGS	GENMASK(29, 24)
++#define   HNAT_ACL_ACT1_HOST_EN		BIT(16)
++#define   HNAT_ACL_ACT1_HOST_IDX	GENMASK(23, 17)
++#define   HNAT_ACL_ACT2_FWD		GENMASK(8, 6)
++#define     HNAT_ACL_FWD_TO_CPU		3
++
++/* Shared hit counters: packets and bytes, LAN to WAN then WAN to LAN */
++#define HNAT_REG_COUNTER(_i, _w)	(0x2b000 + (_i) * 16 + (_w) * 4)
++
++struct ar8327_hnat;
++struct flow_block_offload;
++struct flow_cls_offload;
++struct net_device;
++
++/**
++ * struct ar8327_hnat_ops - what the offload core needs from the switch driver
++ * @read: read a switch register, may sleep
++ * @write: write a switch register, may sleep
++ * @vlan_ports: member ports of @vid without the CPU port; @tagged returns the
++ *	subset that sends the VLAN tagged. Returns 0 if the VLAN is unknown.
++ * @find_port: port behind which @mac was learned in @vid, or -errno
++ * @lan_mask: netmask of the local subnet on VLAN @vid of @dev holding @ip, or 0
++ */
++struct ar8327_hnat_ops {
++	u32 (*read)(void *ctx, u32 reg);
++	void (*write)(void *ctx, u32 reg, u32 val);
++	u32 (*vlan_ports)(void *ctx, u16 vid, u32 *tagged);
++	int (*find_port)(void *ctx, const u8 *mac, u16 vid);
++	u32 (*lan_mask)(void *ctx, struct net_device *dev, u16 vid, u32 ip);
++};
++
++#if IS_ENABLED(CONFIG_AR8216_PHY_HNAT)
++struct ar8327_hnat *ar8327_hnat_create(const struct ar8327_hnat_ops *ops,
++				       void *ctx, const char *name);
++void ar8327_hnat_destroy(struct ar8327_hnat *h);
++void ar8327_hnat_suspend(struct ar8327_hnat *h);
++void ar8327_hnat_resume(struct ar8327_hnat *h);
++int ar8327_hnat_setup_ft(struct ar8327_hnat *h, struct net_device *dev,
++			 struct flow_block_offload *bo);
++int ar8327_hnat_flow_cmd(struct ar8327_hnat *h, struct flow_cls_offload *f);
++void ar8327_hnat_age(struct ar8327_hnat *h);
++#else
++static inline struct ar8327_hnat *
++ar8327_hnat_create(const struct ar8327_hnat_ops *ops, void *ctx,
++		   const char *name)
++{
++	return NULL;
++}
++
++static inline void ar8327_hnat_destroy(struct ar8327_hnat *h) { }
++static inline void ar8327_hnat_suspend(struct ar8327_hnat *h) { }
++static inline void ar8327_hnat_resume(struct ar8327_hnat *h) { }
++#endif
++
++#endif
+diff --git a/target/linux/generic/files/drivers/net/phy/ar8327_hnat_sim.h b/target/linux/generic/files/drivers/net/phy/ar8327_hnat_sim.h
+new file mode 100644
+index 0000000..7718774
+--- /dev/null
++++ b/target/linux/generic/files/drivers/net/phy/ar8327_hnat_sim.h
+@@ -0,0 +1,494 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Software model of the AR8337 L3 engine, for tests only
++ *
++ * It follows the register specification: table engine, ACLs, router interfaces,
++ * host table and NAPT. Where the behaviour of the real switch is unknown, the
++ * model does the least favourable thing, so that the driver is not tested
++ * against wishful thinking. It cannot show that the real switch follows the
++ * specification.
++ */
++#ifndef __AR8327_HNAT_SIM_H
++#define __AR8327_HNAT_SIM_H
++
++#include <linux/bitfield.h>
++#include <linux/etherdevice.h>
++#include <linux/in.h>
++#include <linux/string.h>
++#include <linux/unaligned.h>
++
++#include "ar8327_hnat.h"
++
++#define SIM_REGS	(0x60000 / 4)
++#define LAN_VID		1
++#define WAN_VID		2
++#define LAN_PORTS	0x3c
++#define WAN_PORTS	0x02
++
++struct sim {
++	u32 *reg;
++	u32 napt[HNAT_NAPT_ENTRIES][5];
++	bool napt_used[HNAT_NAPT_ENTRIES];
++	u32 host[HNAT_HOST_ENTRIES][7];
++	bool host_used[HNAT_HOST_ENTRIES];
++	int ways;		/* NAPT bucket size */
++	int busy;		/* reads until the engine is done */
++	bool stale;		/* next result read still shows the old flag */
++	bool stuck;
++	bool merge_acl;		/* all matching rules apply, not only the first */
++	int client_port;
++	unsigned int bad;	/* protocol violations by the driver */
++	unsigned long writes;
++};
++
++/* ---- table engine model ---- */
++
++static u32 sim_napt_hash(const u32 *w)
++{
++	u32 v = w[0] ^ w[1] ^ (w[2] >> 20) ^ (w[3] & 0xc0ffffff);
++
++	v ^= v >> 16;
++	v ^= v >> 8;
++	return v;
++}
++
++static bool sim_napt_same(const u32 *a, const u32 *b)
++{
++	return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] &&
++	       !((a[3] ^ b[3]) & (HNAT_NAPT3_PROTO | HNAT_NAPT3_PRIV_IP_HI));
++}
++
++static int sim_napt_find(struct sim *s, const u32 *w)
++{
++	int i;
++
++	for (i = 0; i < HNAT_NAPT_ENTRIES; i++)
++		if (s->napt_used[i] && sim_napt_same(s->napt[i], w))
++			return i;
++	return -1;
++}
++
++static int sim_napt_op(struct sim *s, u32 op, u32 cmd, u32 *w)
++{
++	int i, base, idx = FIELD_GET(HNAT_TBL_INDEX, cmd);
++
++	switch (op) {
++	case HNAT_OP_FLUSH:
++		memset(s->napt_used, 0, sizeof(s->napt_used));
++		return 0;
++	case HNAT_OP_ADD:
++		if (sim_napt_find(s, w) >= 0) {
++			s->bad++;	/* duplicate insert */
++			return -1;
++		}
++		base = sim_napt_hash(w) % (HNAT_NAPT_ENTRIES / s->ways) * s->ways;
++		for (i = base; i < base + s->ways; i++) {
++			if (s->napt_used[i])
++				continue;
++			memcpy(s->napt[i], w, sizeof(s->napt[i]));
++			s->napt_used[i] = true;
++			return i;
++		}
++		return -1;
++	case HNAT_OP_DEL:
++		i = sim_napt_find(s, w);
++		if (i >= 0)
++			s->napt_used[i] = false;
++		return i;
++	case HNAT_OP_SEARCH:
++		i = sim_napt_find(s, w);
++		break;
++	case HNAT_OP_NEXT:
++		for (i = (idx + 1) % HNAT_NAPT_ENTRIES; i < HNAT_NAPT_ENTRIES; i++) {
++			if (!s->napt_used[i])
++				continue;
++			if ((cmd & HNAT_TBL_MATCH_AGE) &&
++			    (s->napt[i][4] ^ w[4]) & HNAT_NAPT4_AGE)
++				continue;
++			break;
++		}
++		if (i == HNAT_NAPT_ENTRIES)
++			i = -1;
++		break;
++	default:
++		s->bad++;
++		return -1;
++	}
++
++	if (i >= 0)
++		memcpy(w, s->napt[i], sizeof(s->napt[i]));
++	return i;
++}
++
++static int sim_host_find(struct sim *s, u32 ip)
++{
++	int i;
++
++	for (i = 0; i < HNAT_HOST_ENTRIES; i++)
++		if (s->host_used[i] && s->host[i][0] == ip)
++			return i;
++	return -1;
++}
++
++static int sim_host_op(struct sim *s, u32 op, u32 *w)
++{
++	int i;
++
++	switch (op) {
++	case HNAT_OP_FLUSH:
++		memset(s->host_used, 0, sizeof(s->host_used));
++		return 0;
++	case HNAT_OP_ADD:
++		if (sim_host_find(s, w[0]) >= 0) {
++			s->bad++;
++			return -1;
++		}
++		/* hand out high slots, so that index 0 is not special */
++		for (i = HNAT_HOST_ENTRIES - 1; i >= 0; i--) {
++			if (s->host_used[i])
++				continue;
++			memcpy(s->host[i], w, sizeof(s->host[i]));
++			s->host_used[i] = true;
++			return i;
++		}
++		return -1;
++	case HNAT_OP_DEL:
++		i = sim_host_find(s, w[0]);
++		if (i >= 0)
++			s->host_used[i] = false;
++		else
++			s->bad++;
++		return i;
++	default:
++		s->bad++;
++		return -1;
++	}
++}
++
++static u32 sim_read(void *ctx, u32 reg)
++{
++	struct sim *s = ctx;
++	u32 val = s->reg[reg / 4];
++	int i, used = 0;
++
++	if (reg == HNAT_REG_NAPT_USED) {
++		for (i = 0; i < HNAT_NAPT_ENTRIES; i++)
++			used += s->napt_used[i];
++		return used;
++	}
++	if (reg != HNAT_REG_TBL_CMD)
++		return val;
++
++	if (s->stuck)
++		return val | HNAT_TBL_BUSY;
++	if (s->busy) {
++		s->busy--;
++		return val | HNAT_TBL_BUSY;
++	}
++	if (s->stale) {
++		s->stale = false;
++		return val ^ HNAT_TBL_OK;
++	}
++	return val;
++}
++
++static void sim_write(void *ctx, u32 reg, u32 val)
++{
++	struct sim *s = ctx;
++	u32 *w = &s->reg[HNAT_REG_TBL_DATA(0) / 4];
++	int idx;
++
++	s->writes++;
++	if (WARN_ON(reg >= SIM_REGS * 4 || reg % 4)) {
++		s->bad++;
++		return;
++	}
++	if (s->busy && (reg == HNAT_REG_TBL_CMD ||
++			(reg >= HNAT_REG_TBL_DATA(0) &&
++			 reg <= HNAT_REG_TBL_DATA(6))))
++		s->bad++;
++
++	s->reg[reg / 4] = val;
++	if (reg != HNAT_REG_TBL_CMD || !(val & HNAT_TBL_BUSY))
++		return;
++
++	switch (FIELD_GET(HNAT_TBL_SEL, val)) {
++	case HNAT_TBL_NAPT:
++		idx = sim_napt_op(s, FIELD_GET(HNAT_TBL_OP, val), val, w);
++		break;
++	case HNAT_TBL_HOST:
++		idx = sim_host_op(s, FIELD_GET(HNAT_TBL_OP, val), w);
++		break;
++	case HNAT_TBL_NAT:
++		idx = 0;
++		break;
++	default:
++		s->bad++;
++		idx = -1;
++	}
++
++	val &= ~(HNAT_TBL_BUSY | HNAT_TBL_OK | HNAT_TBL_INDEX);
++	if (idx >= 0)
++		val |= HNAT_TBL_OK | FIELD_PREP(HNAT_TBL_INDEX, idx);
++	s->reg[reg / 4] = val;
++	s->busy = 2;
++	s->stale = true;
++}
++
++/* ---- forwarding model ---- */
++
++struct pkt {
++	int port;
++	u16 vid;
++	u8 dmac[ETH_ALEN];
++	u8 smac[ETH_ALEN];
++	u32 sip, dip;
++	u16 sport, dport;
++	u8 proto;
++	u8 flags;
++	u8 ttl;
++	u8 ihl;		/* 5 without options */
++	bool mf;
++	bool no_csum;
++};
++
++enum verdict { TO_CPU, BRIDGED, ROUTED, DROPPED };
++
++static bool sim_slot_match(struct sim *s, int slot, const struct pkt *p)
++{
++	u32 type, val[5], mask[5], f[4] = {};
++	u8 win[16] = {};
++	int i;
++
++	for (i = 0; i < 5; i++) {
++		val[i] = s->reg[HNAT_REG_ACL_VAL(slot, i) / 4];
++		mask[i] = s->reg[HNAT_REG_ACL_MASK(slot, i) / 4];
++	}
++	type = FIELD_GET(HNAT_ACL_MASK4_TYPE, mask[4]);
++	if (!(val[4] & BIT(p->port)))
++		return false;
++
++	switch (type) {
++	case HNAT_ACL_TYPE_MAC:
++		f[0] = get_unaligned_be32(p->dmac + 2);
++		f[1] = get_unaligned_be16(p->dmac) |
++		       (u32)get_unaligned_be16(p->smac + 4) << 16;
++		f[2] = get_unaligned_be32(p->smac);
++		break;
++	case HNAT_ACL_TYPE_IP4:
++		f[0] = p->dip;
++		f[1] = p->sip;
++		f[2] = (u32)p->dport << 16 | p->proto;
++		f[3] = p->sport;
++		if (p->proto == IPPROTO_TCP)
++			f[3] |= FIELD_PREP(HNAT_ACL_IP4_TCP_FLAGS, p->flags);
++		/* both port fields must be in mask mode, they are unused */
++		if ((mask[3] & HNAT_ACL_IP4_MASK3_PORTS) !=
++		    HNAT_ACL_IP4_MASK3_PORTS)
++			s->bad++;
++		mask[3] &= ~HNAT_ACL_IP4_MASK3_PORTS;
++		break;
++	case HNAT_ACL_TYPE_WINDOW: {
++		u32 ctl = s->reg[HNAT_REG_WIN_CTRL0(p->port) / 4];
++		u8 ip[20] = {}, l4[8] = {};
++		int n = 0, ofs, len;
++
++		ip[0] = 0x40 | p->ihl;
++		ip[6] = p->mf ? 0x20 : 0;
++		ip[8] = p->ttl;
++		ip[9] = p->proto;
++		put_unaligned_be32(p->sip, ip + 12);
++		put_unaligned_be32(p->dip, ip + 16);
++		put_unaligned_be16(p->sport, l4);
++		put_unaligned_be16(p->dport, l4 + 2);
++		if (!p->no_csum)
++			l4[6] = 0x5a;
++
++		if (ctl & GENMASK(19, 16))
++			s->bad++;	/* no L2 window expected */
++		ofs = FIELD_GET(HNAT_WIN_L3_OFS, ctl);
++		len = FIELD_GET(HNAT_WIN_L3_LEN, ctl);
++		while (len--)
++			win[n++] = ip[ofs++];
++		ofs = FIELD_GET(HNAT_WIN_L4_OFS, ctl);
++		len = FIELD_GET(HNAT_WIN_L4_LEN_BITS, ctl);
++		while (len--)
++			win[n++] = l4[ofs++];
++		for (i = 0; i < 4; i++)
++			f[3 - i] = get_unaligned_be32(win + i * 4);
++		break;
++	}
++	default:
++		return false;
++	}
++
++	for (i = 0; i < 4; i++)
++		if ((f[i] ^ val[i]) & mask[i])
++			return false;
++	return true;
++}
++
++static void sim_acl(struct sim *s, const struct pkt *p, bool *cpu, int *host)
++{
++	int slot;
++
++	*cpu = false;
++	*host = -1;
++	if (!(s->reg[HNAT_REG_MODULE_EN / 4] & HNAT_MODULE_EN_ACL))
++		return;
++
++	for (slot = 0; slot < HNAT_ACL_SLOTS; slot += 2) {
++		u32 m0 = s->reg[HNAT_REG_ACL_MASK(slot, 4) / 4];
++		u32 m1 = s->reg[HNAT_REG_ACL_MASK(slot + 1, 4) / 4];
++		u32 act1, act2;
++
++		if (!FIELD_GET(HNAT_ACL_MASK4_TYPE, m0))
++			continue;
++		if (FIELD_GET(HNAT_ACL_MASK4_SPAN, m0) != HNAT_ACL_SPAN_START ||
++		    FIELD_GET(HNAT_ACL_MASK4_SPAN, m1) != HNAT_ACL_SPAN_END) {
++			s->bad++;
++			continue;
++		}
++		if (!sim_slot_match(s, slot, p) ||
++		    !sim_slot_match(s, slot + 1, p))
++			continue;
++
++		act1 = s->reg[HNAT_REG_ACL_ACT(slot, 1) / 4];
++		act2 = s->reg[HNAT_REG_ACL_ACT(slot, 2) / 4];
++		if (act1 != s->reg[HNAT_REG_ACL_ACT(slot + 1, 1) / 4] ||
++		    act2 != s->reg[HNAT_REG_ACL_ACT(slot + 1, 2) / 4])
++			s->bad++;
++		if (FIELD_GET(HNAT_ACL_ACT2_FWD, act2) == HNAT_ACL_FWD_TO_CPU)
++			*cpu = true;
++		if ((act1 & HNAT_ACL_ACT1_HOST_EN) && *host < 0)
++			*host = FIELD_GET(HNAT_ACL_ACT1_HOST_IDX, act1);
++		if (!s->merge_acl)
++			break;
++	}
++}
++
++static bool sim_is_router(struct sim *s, const struct pkt *p)
++{
++	u32 w[3];
++	u8 mac[ETH_ALEN];
++	int i, j;
++
++	for (i = 0; i < HNAT_INTF_ENTRIES; i++) {
++		u16 lo, hi;
++
++		for (j = 0; j < 3; j++)
++			w[j] = s->reg[HNAT_REG_INTF(i, j) / 4];
++		if (!(w[2] & HNAT_INTF2_IP4_ROUTE))
++			continue;
++		put_unaligned_be32(w[0], mac + 2);
++		put_unaligned_be16(FIELD_GET(HNAT_INTF1_MAC01, w[1]), mac);
++		lo = FIELD_GET(HNAT_INTF1_VID_LOW, w[1]);
++		hi = FIELD_GET(HNAT_INTF1_VID_HI_LO, w[1]) |
++		     FIELD_GET(HNAT_INTF2_VID_HI_HI, w[2]) << 4;
++		if (ether_addr_equal(mac, p->dmac) && p->vid >= lo &&
++		    p->vid <= hi)
++			return true;
++	}
++	return false;
++}
++
++static enum verdict sim_forward(struct sim *s, struct pkt *p)
++{
++	u32 mod = s->reg[HNAT_REG_MODULE_EN / 4];
++	u32 lan = s->reg[HNAT_REG_LAN_ADDR / 4];
++	u32 mask = s->reg[HNAT_REG_LAN_MASK / 4];
++	bool l4 = p->proto == IPPROTO_TCP || p->proto == IPPROTO_UDP;
++	bool cpu;
++	u32 *e, *n;
++	int host, i, intf;
++
++	sim_acl(s, p, &cpu, &host);
++	if (cpu)
++		return TO_CPU;
++	if (!(mod & HNAT_MODULE_EN_L3) ||
++	    !(s->reg[HNAT_REG_ROUTER_CTRL / 4] & HNAT_ROUTER_CTRL_EN) ||
++	    !sim_is_router(s, p))
++		return BRIDGED;
++
++	if ((BIT(p->port) & WAN_PORTS) && (p->dip & mask) == lan &&
++	    (s->reg[HNAT_REG_VLAN_TRANS / 4] & HNAT_VLAN_TRANS_NET_ISO))
++		return DROPPED;
++
++	/*
++	 * Unfavourable assumptions: control flags, fragments and options are
++	 * translated like any other packet, and protocols without ports are
++	 * routed untranslated if there is a next hop.
++	 */
++	if (l4 && (p->sip & mask) == lan) {
++		for (i = 0; i < HNAT_NAPT_ENTRIES; i++) {
++			u32 priv;
++
++			e = s->napt[i];
++			if (!s->napt_used[i])
++				continue;
++			priv = FIELD_GET(HNAT_NAPT3_PRIV_IP_HI, e[3]) << 12 |
++			       FIELD_GET(HNAT_NAPT2_PRIV_IP_LO, e[2]);
++			if (priv == p->sip && e[0] == p->dip &&
++			    e[1] == ((u32)p->sport << 16 | p->dport) &&
++			    FIELD_GET(HNAT_NAPT3_PROTO, e[3]) ==
++			    (p->proto == IPPROTO_UDP))
++				break;
++		}
++		if (i == HNAT_NAPT_ENTRIES)
++			return TO_CPU;
++		e[4] = HNAT_NAPT_AGE_FRESH;
++		p->sport = FIELD_GET(HNAT_NAPT2_PUB_PORT, e[2]);
++		i = FIELD_GET(HNAT_NAPT2_PUB_IDX, e[2]);
++		if (!(s->reg[HNAT_REG_PUB_VALID / 4] & BIT(i)) ||
++		    s->reg[HNAT_REG_PUB(i, 1) / 4] != 1 ||
++		    s->reg[HNAT_REG_PUB(i, 0) / 4] !=
++		    s->reg[HNAT_REG_PUB_OFFLOAD(i) / 4])
++			s->bad++;
++		p->sip = s->reg[HNAT_REG_PUB_EDIT(i) / 4];
++	} else if (l4) {
++		for (i = 0; i < HNAT_NAPT_ENTRIES; i++) {
++			int pub;
++
++			e = s->napt[i];
++			if (!s->napt_used[i])
++				continue;
++			pub = FIELD_GET(HNAT_NAPT2_PUB_IDX, e[2]);
++			if (s->reg[HNAT_REG_PUB(pub, 0) / 4] == p->dip &&
++			    s->reg[HNAT_REG_PUB(pub, 1) / 4] == 1 &&
++			    e[0] == p->sip &&
++			    FIELD_GET(HNAT_NAPT1_REMOTE_PORT, e[1]) == p->sport &&
++			    FIELD_GET(HNAT_NAPT2_PUB_PORT, e[2]) == p->dport &&
++			    FIELD_GET(HNAT_NAPT3_PROTO, e[3]) ==
++			    (p->proto == IPPROTO_UDP))
++				break;
++		}
++		if (i < HNAT_NAPT_ENTRIES) {
++			e[4] = HNAT_NAPT_AGE_FRESH;
++			p->dport = FIELD_GET(HNAT_NAPT1_PRIV_PORT, e[1]);
++			p->dip = FIELD_GET(HNAT_NAPT3_PRIV_IP_HI, e[3]) << 12 |
++				 FIELD_GET(HNAT_NAPT2_PRIV_IP_LO, e[2]);
++		}
++	}
++
++	if (host < 0)
++		host = sim_host_find(s, p->dip);
++	if (host < 0 || !s->host_used[host])
++		return TO_CPU;
++
++	n = s->host[host];
++	intf = FIELD_GET(HNAT_HOST5_INTF, n[5]) & 7;
++	put_unaligned_be32(n[4], p->dmac + 2);
++	put_unaligned_be16(FIELD_GET(HNAT_HOST5_MAC01, n[5]), p->dmac);
++	put_unaligned_be32(s->reg[HNAT_REG_INTF_EDIT(intf, 0) / 4], p->smac + 2);
++	put_unaligned_be16(FIELD_GET(HNAT_INTF1_MAC01,
++				     s->reg[HNAT_REG_INTF_EDIT(intf, 1) / 4]),
++			   p->smac);
++	p->vid = FIELD_GET(HNAT_INTF1_VID_LOW,
++			   s->reg[HNAT_REG_INTF(intf, 1) / 4]) +
++		 (FIELD_GET(HNAT_HOST5_INTF, n[5]) >> 3);
++	p->port = FIELD_GET(HNAT_HOST5_PORT, n[5]);
++	p->ttl--;
++	return ROUTED;
++}
++
++#endif
+diff --git a/target/linux/generic/files/drivers/net/phy/ar8327_hnat_test.c b/target/linux/generic/files/drivers/net/phy/ar8327_hnat_test.c
+new file mode 100644
+index 0000000..759760a
+--- /dev/null
++++ b/target/linux/generic/files/drivers/net/phy/ar8327_hnat_test.c
+@@ -0,0 +1,1064 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * KUnit test for the AR8337 hardware NAPT offload
++ *
++ * The offload core programs the software model in ar8327_hnat_sim.h, then
++ * packets are sent through the model.
++ */
++#include <kunit/test.h>
++#include <linux/etherdevice.h>
++#include <linux/if_vlan.h>
++#include <linux/ip.h>
++#include <linux/phy.h>
++#include <linux/prandom.h>
++#include <linux/switch.h>
++#include <linux/unaligned.h>
++#include <net/flow_offload.h>
++#include <net/pkt_cls.h>
++
++#include "ar8216.h"
++#include "ar8327_hnat_sim.h"
++
++#define TAGGED_VID	7	/* a VLAN with a tagged member, port 5 */
++#define IP(a, b, c, d)	((a) << 24 | (b) << 16 | (c) << 8 | (d))
++#define ROUTER_IP	IP(192, 168, 1, 1)
++#define CLIENT_IP	IP(192, 168, 1, 100)
++#define PUBLIC_IP	IP(203, 0, 113, 5)
++#define REMOTE_IP	IP(198, 51, 100, 20)
++#define FIN 0x01
++#define SYN 0x02
++#define RST 0x04
++#define ACK 0x10
++
++static const u8 lan_mac[ETH_ALEN] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
++static const u8 wan_mac[ETH_ALEN] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x56 };
++static const u8 gw_mac[ETH_ALEN] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01 };
++static const u8 gw2_mac[ETH_ALEN] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02 };
++static const u8 client_mac[ETH_ALEN] = { 0x02, 0xc1, 0x1e, 0x47, 0x00, 0x64 };
++static const u8 other_mac[ETH_ALEN] = { 0x02, 0xc1, 0x1e, 0x47, 0x00, 0x65 };
++
++struct ctx {
++	struct sim *sim;
++	struct ar8327_hnat *h;
++	struct net_device *dev;
++	struct net_device *other;
++	struct flow_block block;
++	struct netlink_ext_ack extack;
++};
++
++/* ---- the rest of the switch driver ---- */
++
++static u32 sim_vlan_ports(void *ctx, u16 vid, u32 *tagged)
++{
++	*tagged = 0;
++	switch (vid) {
++	case LAN_VID:
++		return LAN_PORTS;
++	case WAN_VID:
++		return WAN_PORTS;
++	case TAGGED_VID:
++		*tagged = BIT(1);
++		return BIT(1);
++	}
++	return 0;
++}
++
++static int sim_find_port(void *ctx, const u8 *mac, u16 vid)
++{
++	struct sim *s = ctx;
++
++	if (ether_addr_equal(mac, client_mac) && vid == LAN_VID)
++		return s->client_port;
++	if (ether_addr_equal(mac, other_mac) && vid == LAN_VID)
++		return 4;
++	if ((ether_addr_equal(mac, gw_mac) || ether_addr_equal(mac, gw2_mac)) &&
++	    (vid == WAN_VID || vid == TAGGED_VID))
++		return 1;
++	return -ENOENT;
++}
++
++static u32 sim_lan_mask(void *ctx, struct net_device *dev, u16 vid, u32 ip)
++{
++	if (vid == LAN_VID && (ip & 0xffffff00) == (ROUTER_IP & 0xffffff00))
++		return 0xffffff00;
++	return 0;
++}
++
++/* Reconstruct the switch address from the actual MDIO page and selectors. */
++static u32 sim_mdio_addr(u32 reg)
++{
++	u16 r1, r2, page;
++
++	split_addr(reg, &r1, &r2, &page);
++	return (page << 9) | (r2 << 6) | (r1 << 1);
++}
++
++static u32 sim_mdio_read(void *ctx, u32 reg)
++{
++	return sim_read(ctx, sim_mdio_addr(reg));
++}
++
++static void sim_mdio_write(void *ctx, u32 reg, u32 val)
++{
++	sim_write(ctx, sim_mdio_addr(reg), val);
++}
++
++static const struct ar8327_hnat_ops sim_ops = {
++	.read = sim_mdio_read,
++	.write = sim_mdio_write,
++	.vlan_ports = sim_vlan_ports,
++	.find_port = sim_find_port,
++	.lan_mask = sim_lan_mask,
++};
++
++/* ---- rules as the flowtable builds them ---- */
++
++struct test_flow {
++	unsigned long cookie[2];	/* original, reply */
++	u32 priv, remote, pub;
++	u16 priv_port, remote_port, pub_port;
++	u8 proto;
++	const u8 *client;
++	const u8 *gateway;
++	u16 wan_vid;
++	bool dnat;			/* connection opened from the WAN */
++};
++
++#define TEST_FLOW(...)							\
++	((struct test_flow) {						\
++		.cookie = { 0x1000, 0x1001 }, .priv = CLIENT_IP,	\
++		.remote = REMOTE_IP, .pub = PUBLIC_IP,			\
++		.priv_port = 40000, .remote_port = 443,			\
++		.pub_port = 50000, .proto = IPPROTO_TCP,		\
++		.client = client_mac, .gateway = gw_mac,		\
++		.wan_vid = WAN_VID, ##__VA_ARGS__ })
++
++struct test_rule {
++	struct flow_dissector dissector;
++	struct flow_dissector_key_meta meta;
++	struct flow_dissector_key_control control;
++	struct flow_dissector_key_basic basic;
++	struct flow_dissector_key_ipv4_addrs ipv4;
++	struct flow_dissector_key_ports ports;
++	struct flow_dissector_key_vlan vlan;
++};
++
++enum rule_flaw {
++	FLAW_NONE,
++	FLAW_NO_VLAN,
++	FLAW_NO_NAT,
++	FLAW_TWICE_NAT,
++	FLAW_OTHER_DEV,
++	FLAW_PPPOE,
++	FLAW_GRE,
++	FLAW_NUM,
++};
++
++static struct flow_action_entry *next_act(struct flow_rule *rule)
++{
++	unsigned int i = rule->action.num_entries++;
++
++	return &rule->action.entries[i];
++}
++
++static void mangle(struct flow_rule *rule, enum flow_action_mangle_base type,
++		   u32 offset, u32 val, u32 mask)
++{
++	struct flow_action_entry *act = next_act(rule);
++
++	act->id = FLOW_ACTION_MANGLE;
++	act->mangle.htype = type;
++	act->mangle.offset = offset;
++	act->mangle.val = val;
++	act->mangle.mask = mask;
++}
++
++/* Same encoding as net/netfilter/nf_flow_table_offload.c */
++static void mangle_eth(struct flow_rule *rule, const u8 *src, const u8 *dst)
++{
++	u16 val16;
++	u32 val;
++
++	memcpy(&val16, src, 2);
++	mangle(rule, FLOW_ACT_MANGLE_HDR_TYPE_ETH, 4, val16 << 16, ~0xffff0000);
++	memcpy(&val, src + 2, 4);
++	mangle(rule, FLOW_ACT_MANGLE_HDR_TYPE_ETH, 8, val, ~0xffffffff);
++	memcpy(&val, dst, 4);
++	mangle(rule, FLOW_ACT_MANGLE_HDR_TYPE_ETH, 0, val, ~0xffffffff);
++	memcpy(&val16, dst + 4, 2);
++	mangle(rule, FLOW_ACT_MANGLE_HDR_TYPE_ETH, 4, val16, ~0x0000ffff);
++}
++
++static void mangle_src(struct flow_rule *rule, u32 ip, u16 port)
++{
++	mangle(rule, FLOW_ACT_MANGLE_HDR_TYPE_IP4, offsetof(struct iphdr, saddr),
++	       (__force u32)htonl(ip), 0);
++	mangle(rule, FLOW_ACT_MANGLE_HDR_TYPE_TCP, 0,
++	       (__force u32)htonl((u32)port << 16),
++	       ~(__force u32)htonl(0xffff0000));
++}
++
++static void mangle_dst(struct flow_rule *rule, u32 ip, u16 port)
++{
++	mangle(rule, FLOW_ACT_MANGLE_HDR_TYPE_IP4, offsetof(struct iphdr, daddr),
++	       (__force u32)htonl(ip), 0);
++	mangle(rule, FLOW_ACT_MANGLE_HDR_TYPE_TCP, 0,
++	       (__force u32)htonl(port), ~(__force u32)htonl(0xffff));
++}
++
++#define TEST_KEY(t, id, field) do {					\
++	(t)->dissector.used_keys |= BIT_ULL(id);			\
++	(t)->dissector.offset[id] = offsetof(struct test_rule, field);	\
++} while (0)
++
++static int send_rule(struct kunit *test, const struct test_flow *tf, int dir,
++		     enum rule_flaw flaw)
++{
++	struct ctx *c = test->priv;
++	struct flow_cls_offload f = { .command = FLOW_CLS_REPLACE };
++	struct test_rule *key, *mask;
++	struct flow_action_entry *act;
++	struct flow_rule *rule;
++	bool outbound = dir == (tf->dnat ? 1 : 0);
++	int err;
++
++	key = kunit_kzalloc(test, sizeof(*key), GFP_KERNEL);
++	mask = kunit_kzalloc(test, sizeof(*mask), GFP_KERNEL);
++	rule = flow_rule_alloc(24);
++	KUNIT_ASSERT_NOT_NULL(test, key);
++	KUNIT_ASSERT_NOT_NULL(test, mask);
++	KUNIT_ASSERT_NOT_NULL(test, rule);
++	rule->action.num_entries = 0;
++
++	TEST_KEY(key, FLOW_DISSECTOR_KEY_META, meta);
++	TEST_KEY(key, FLOW_DISSECTOR_KEY_CONTROL, control);
++	TEST_KEY(key, FLOW_DISSECTOR_KEY_BASIC, basic);
++	TEST_KEY(key, FLOW_DISSECTOR_KEY_IPV4_ADDRS, ipv4);
++	if (flaw != FLAW_GRE)
++		TEST_KEY(key, FLOW_DISSECTOR_KEY_PORTS, ports);
++	if (flaw != FLAW_NO_VLAN)
++		TEST_KEY(key, FLOW_DISSECTOR_KEY_VLAN, vlan);
++
++	key->meta.ingress_ifindex = c->dev->ifindex;
++	key->control.addr_type = FLOW_DISSECTOR_KEY_IPV4_ADDRS;
++	key->basic.n_proto = htons(ETH_P_IP);
++	key->basic.ip_proto = flaw == FLAW_GRE ? IPPROTO_GRE : tf->proto;
++	key->vlan.vlan_id = outbound ? LAN_VID : tf->wan_vid;
++	key->vlan.vlan_tpid = htons(ETH_P_8021Q);
++	if (outbound) {
++		key->ipv4.src = htonl(tf->priv);
++		key->ipv4.dst = htonl(tf->remote);
++		key->ports.src = htons(tf->priv_port);
++		key->ports.dst = htons(tf->remote_port);
++		mangle_eth(rule, wan_mac, tf->gateway);
++	} else {
++		key->ipv4.src = htonl(tf->remote);
++		key->ipv4.dst = htonl(tf->pub);
++		key->ports.src = htons(tf->remote_port);
++		key->ports.dst = htons(tf->pub_port);
++		mangle_eth(rule, lan_mac, tf->client);
++	}
++
++	next_act(rule)->id = FLOW_ACTION_VLAN_POP;
++	if (flaw == FLAW_PPPOE)
++		next_act(rule)->id = FLOW_ACTION_PPPOE_PUSH;
++	act = next_act(rule);
++	act->id = FLOW_ACTION_VLAN_PUSH;
++	act->vlan.vid = outbound ? tf->wan_vid : LAN_VID;
++	act->vlan.proto = htons(ETH_P_8021Q);
++	if (flaw != FLAW_NO_NAT && (outbound || flaw == FLAW_TWICE_NAT))
++		mangle_src(rule, tf->pub, tf->pub_port);
++	if (flaw != FLAW_NO_NAT && (!outbound || flaw == FLAW_TWICE_NAT))
++		mangle_dst(rule, tf->priv, tf->priv_port);
++	next_act(rule)->id = FLOW_ACTION_CSUM;
++	act = next_act(rule);
++	act->id = FLOW_ACTION_REDIRECT;
++	act->dev = flaw == FLAW_OTHER_DEV ? c->other : c->dev;
++
++	rule->match.dissector = &key->dissector;
++	rule->match.key = key;
++	rule->match.mask = mask;
++	f.rule = rule;
++	f.cookie = tf->cookie[dir];
++	f.common.extack = &c->extack;
++	err = ar8327_hnat_flow_cmd(c->h, &f);
++	kfree(rule);
++	kunit_kfree(test, key);
++	kunit_kfree(test, mask);
++	return err;
++}
++
++static int add_flow(struct kunit *test, const struct test_flow *tf)
++{
++	/* Netfilter offers both rules and counts any successful callback. */
++	int orig = send_rule(test, tf, 0, FLAW_NONE);
++	int reply = send_rule(test, tf, 1, FLAW_NONE);
++
++	if (!orig || !reply)
++		return 0;
++	return orig == -EAGAIN ? reply : orig;
++}
++
++static int flow_cmd(struct kunit *test, unsigned long cookie,
++		    enum flow_cls_command cmd, struct flow_stats *stats)
++{
++	struct flow_cls_offload f = { .command = cmd, .cookie = cookie };
++	struct ctx *c = test->priv;
++	int err = ar8327_hnat_flow_cmd(c->h, &f);
++
++	if (stats)
++		*stats = f.stats;
++	return err;
++}
++
++static int used(const bool *map, int n)
++{
++	int i, cnt = 0;
++
++	for (i = 0; i < n; i++)
++		cnt += map[i];
++	return cnt;
++}
++
++#define NAPT_USED(s)	used((s)->napt_used, HNAT_NAPT_ENTRIES)
++#define HOST_USED(s)	used((s)->host_used, HNAT_HOST_ENTRIES)
++
++static struct pkt out_pkt(void)
++{
++	struct pkt p = {
++		.port = 3, .vid = LAN_VID, .sip = CLIENT_IP, .dip = REMOTE_IP,
++		.sport = 40000, .dport = 443, .proto = IPPROTO_TCP,
++		.flags = ACK, .ttl = 64, .ihl = 5,
++	};
++
++	ether_addr_copy(p.dmac, lan_mac);
++	ether_addr_copy(p.smac, client_mac);
++	return p;
++}
++
++static struct pkt in_pkt(void)
++{
++	struct pkt p = {
++		.port = 1, .vid = WAN_VID, .sip = REMOTE_IP, .dip = PUBLIC_IP,
++		.sport = 443, .dport = 50000, .proto = IPPROTO_TCP,
++		.flags = ACK, .ttl = 57, .ihl = 5,
++	};
++
++	ether_addr_copy(p.dmac, wan_mac);
++	ether_addr_copy(p.smac, gw_mac);
++	return p;
++}
++
++static const char * const verdict_name[] = {
++	"to CPU", "bridged", "routed", "dropped"
++};
++
++/* Send @pkt under both possible ACL semantics */
++#define EXPECT_VERDICT(test, packet, want, what) do {			\
++	struct sim *_s = ((struct ctx *)(test)->priv)->sim;		\
++	int _m;								\
++									\
++	for (_m = 0; _m < 2; _m++) {					\
++		struct pkt _p = (packet);				\
++		enum verdict _v;					\
++									\
++		_s->merge_acl = _m;					\
++		_v = sim_forward(_s, &_p);				\
++		KUNIT_EXPECT_STREQ_MSG(test, verdict_name[_v],		\
++				       verdict_name[want],		\
++				       "%s, acl merge %d", what, _m);	\
++	}								\
++} while (0)
++
++/* ---- tests ---- */
++
++/* Words computed by hand from the specification */
++static void hnat_test_encoding(struct kunit *test)
++{
++	struct ctx *c = test->priv;
++	struct sim *s = c->sim;
++	struct test_flow tf = TEST_FLOW();
++	int i, gw = -1, client = -1;
++
++	KUNIT_ASSERT_EQ(test, send_rule(test, &tf, 0, FLAW_NONE), -EAGAIN);
++	KUNIT_EXPECT_EQ(test, NAPT_USED(s), 0);
++	KUNIT_EXPECT_EQ(test, s->writes, 0);
++	KUNIT_ASSERT_EQ(test, send_rule(test, &tf, 1, FLAW_NONE), 0);
++	KUNIT_ASSERT_EQ(test, NAPT_USED(s), 1);
++
++	for (i = 0; !s->napt_used[i]; i++)
++		;
++	KUNIT_EXPECT_EQ(test, s->napt[i][0], 0xc6336414);	/* remote IP */
++	KUNIT_EXPECT_EQ(test, s->napt[i][1], 0x9c4001bb);	/* 40000, 443 */
++	KUNIT_EXPECT_EQ(test, s->napt[i][2], 0x1640c350);	/* .164, 0, 50000 */
++	KUNIT_EXPECT_EQ(test, s->napt[i][3], 0x083c0a80);
++	KUNIT_EXPECT_EQ(test, s->napt[i][4], 0xe);
++
++	for (i = 0; i < HNAT_HOST_ENTRIES; i++) {
++		if (!s->host_used[i])
++			continue;
++		if (s->host[i][0] == CLIENT_IP)
++			client = i;
++		else
++			gw = i;
++	}
++	KUNIT_ASSERT_GE(test, client, 0);
++	KUNIT_ASSERT_GE(test, gw, 0);
++	KUNIT_EXPECT_EQ(test, s->host[client][4], 0x1e470064);
++	KUNIT_EXPECT_EQ(test, s->host[client][5], 0x300002c1);	/* port 3, LAN */
++	KUNIT_EXPECT_EQ(test, s->host[client][6], 0x7003);
++	KUNIT_EXPECT_EQ(test, s->host[gw][4], 0xbbccdd01);
++	KUNIT_EXPECT_EQ(test, s->host[gw][5], 0x100102aa);	/* port 1, WAN */
++
++	KUNIT_EXPECT_EQ(test, s->reg[0x5a900 / 4], 0x22334455);
++	KUNIT_EXPECT_EQ(test, s->reg[0x5a904 / 4], 0x10010211);
++	KUNIT_EXPECT_EQ(test, s->reg[0x5a908 / 4], 0x100);
++	KUNIT_EXPECT_EQ(test, s->reg[0x02000 / 4], 0x22334455);
++	KUNIT_EXPECT_EQ(test, s->reg[0x5a914 / 4], 0x20020211);
++	KUNIT_EXPECT_EQ(test, s->reg[0x5aa00 / 4], PUBLIC_IP);
++	KUNIT_EXPECT_EQ(test, s->reg[0x2f040 / 4], 1);
++	KUNIT_EXPECT_EQ(test, s->reg[0x0e38 / 4], 0x005f01cb);
++	KUNIT_EXPECT_EQ(test, s->reg[0x0c80 / 4], 0x2);
++	KUNIT_EXPECT_EQ(test, s->reg[0x0c70 / 4], 0x00020000);	/* port 1 */
++	KUNIT_EXPECT_EQ(test, s->reg[0x0c74 / 4], 0x00010001);	/* ports 2, 3 */
++	KUNIT_EXPECT_EQ(test, s->reg[0x0470 / 4], 0xc0a80100);
++	KUNIT_EXPECT_EQ(test, s->reg[0x0030 / 4] & 7, 7);
++}
++
++static void hnat_test_translate(struct kunit *test)
++{
++	struct ctx *c = test->priv;
++	struct sim *s = c->sim;
++	struct test_flow tf = TEST_FLOW();
++	struct pkt p;
++	int dnat;
++
++	/* the same entry must result from either side opening the connection */
++	for (dnat = 0; dnat < 2; dnat++) {
++		tf.dnat = dnat;
++		KUNIT_ASSERT_EQ(test, add_flow(test, &tf), 0);
++
++		p = out_pkt();
++		KUNIT_ASSERT_EQ(test, sim_forward(s, &p), ROUTED);
++		KUNIT_EXPECT_EQ(test, p.sip, PUBLIC_IP);
++		KUNIT_EXPECT_EQ(test, p.sport, 50000);
++		KUNIT_EXPECT_EQ(test, p.dip, REMOTE_IP);
++		KUNIT_EXPECT_EQ(test, p.dport, 443);
++		KUNIT_EXPECT_MEMEQ(test, p.dmac, gw_mac, ETH_ALEN);
++		KUNIT_EXPECT_MEMEQ(test, p.smac, wan_mac, ETH_ALEN);
++		KUNIT_EXPECT_EQ(test, p.port, 1);
++		KUNIT_EXPECT_EQ(test, p.vid, WAN_VID);
++		KUNIT_EXPECT_EQ(test, p.ttl, 63);
++
++		p = in_pkt();
++		KUNIT_ASSERT_EQ(test, sim_forward(s, &p), ROUTED);
++		KUNIT_EXPECT_EQ(test, p.dip, CLIENT_IP);
++		KUNIT_EXPECT_EQ(test, p.dport, 40000);
++		KUNIT_EXPECT_EQ(test, p.sip, REMOTE_IP);
++		KUNIT_EXPECT_MEMEQ(test, p.dmac, client_mac, ETH_ALEN);
++		KUNIT_EXPECT_MEMEQ(test, p.smac, lan_mac, ETH_ALEN);
++		KUNIT_EXPECT_EQ(test, p.port, 3);
++		KUNIT_EXPECT_EQ(test, p.vid, LAN_VID);
++
++		KUNIT_EXPECT_EQ(test, flow_cmd(test, tf.cookie[0],
++					       FLOW_CLS_DESTROY, NULL), 0);
++	}
++}
++
++static void hnat_test_punt(struct kunit *test)
++{
++	static const struct {
++		const char *name;
++		u8 proto, flags, ttl, ihl;
++		bool mf, no_csum;
++	} cases[] = {
++		{ "FIN", IPPROTO_TCP, FIN | ACK, 64, 5 },
++		{ "SYN", IPPROTO_TCP, SYN, 64, 5 },
++		{ "RST", IPPROTO_TCP, RST, 64, 5 },
++		{ "TTL 1", IPPROTO_TCP, ACK, 1, 5 },
++		{ "TTL 0", IPPROTO_TCP, ACK, 0, 5 },
++		{ "fragment", IPPROTO_TCP, ACK, 64, 5, true },
++		{ "options 24", IPPROTO_TCP, ACK, 64, 6 },
++		{ "options 28", IPPROTO_TCP, ACK, 64, 7 },
++		{ "options 32", IPPROTO_TCP, ACK, 64, 8 },
++		{ "options 60", IPPROTO_TCP, ACK, 64, 15 },
++		{ "UDP without checksum", IPPROTO_UDP, 0, 64, 5, false, true },
++		{ "UDP fragment", IPPROTO_UDP, 0, 64, 5, true },
++	};
++	struct test_flow tcp = TEST_FLOW();
++	struct test_flow udp = TEST_FLOW(.cookie = { 2, 3 },
++					 .proto = IPPROTO_UDP);
++	struct pkt p;
++	int i, dir;
++
++	KUNIT_ASSERT_EQ(test, add_flow(test, &tcp), 0);
++	KUNIT_ASSERT_EQ(test, add_flow(test, &udp), 0);
++
++	for (dir = 0; dir < 2; dir++) {
++		p = dir ? in_pkt() : out_pkt();
++		EXPECT_VERDICT(test, p, ROUTED, "plain TCP");
++		p.ttl = 2;
++		EXPECT_VERDICT(test, p, ROUTED, "TTL 2");
++		p = dir ? in_pkt() : out_pkt();
++		p.flags = 0x18;
++		EXPECT_VERDICT(test, p, ROUTED, "PSH ACK");
++		p.proto = IPPROTO_UDP;
++		p.flags = 0;
++		EXPECT_VERDICT(test, p, ROUTED, "plain UDP");
++
++		for (i = 0; i < ARRAY_SIZE(cases); i++) {
++			p = dir ? in_pkt() : out_pkt();
++			p.proto = cases[i].proto;
++			p.flags = cases[i].flags;
++			p.ttl = cases[i].ttl;
++			p.ihl = cases[i].ihl;
++			p.mf = cases[i].mf;
++			p.no_csum = cases[i].no_csum;
++			EXPECT_VERDICT(test, p, TO_CPU, cases[i].name);
++		}
++
++		p = dir ? in_pkt() : out_pkt();
++		p.sport++;
++		EXPECT_VERDICT(test, p, TO_CPU, "unknown connection");
++		p = dir ? in_pkt() : out_pkt();
++		p.proto = IPPROTO_ICMP;
++		EXPECT_VERDICT(test, p, TO_CPU, "ICMP");
++		p.proto = IPPROTO_ESP;
++		EXPECT_VERDICT(test, p, TO_CPU, "ESP");
++	}
++
++	p = out_pkt();
++	p.dip = ROUTER_IP;
++	EXPECT_VERDICT(test, p, TO_CPU, "router address");
++	p = out_pkt();
++	p.dip = PUBLIC_IP;
++	EXPECT_VERDICT(test, p, TO_CPU, "hairpin to public address");
++}
++
++/* Traffic between LAN ports must not notice the offload at all */
++static void hnat_test_bridging(struct kunit *test)
++{
++	static const u8 flags[] = { SYN, FIN | ACK, RST, ACK };
++	struct test_flow tf = TEST_FLOW();
++	struct pkt p = out_pkt();
++	int i, j;
++
++	KUNIT_ASSERT_EQ(test, add_flow(test, &tf), 0);
++	ether_addr_copy(p.dmac, other_mac);
++	p.dip = IP(192, 168, 1, 101);
++	for (i = 0; i < ARRAY_SIZE(flags); i++) {
++		p.flags = flags[i];
++		EXPECT_VERDICT(test, p, BRIDGED, "LAN to LAN TCP");
++	}
++	p.ttl = 1;
++	EXPECT_VERDICT(test, p, BRIDGED, "LAN to LAN TTL 1");
++	p.mf = true;
++	EXPECT_VERDICT(test, p, BRIDGED, "LAN to LAN fragment");
++	p.sip = IP(10, 9, 9, 9);
++	p.dip = IP(10, 9, 9, 10);
++	EXPECT_VERDICT(test, p, BRIDGED, "foreign subnet on the LAN");
++	/* neighbours of the router's MAC, as with devices of the same vendor */
++	for (i = 0; i < ETH_ALEN; i++) {
++		p = out_pkt();
++		p.dmac[i] ^= 0x04;
++		p.dip = IP(192, 168, 1, 101);
++		for (j = 0; j < ARRAY_SIZE(flags); j++) {
++			p.flags = flags[j];
++			EXPECT_VERDICT(test, p, BRIDGED, "similar MAC");
++		}
++		p.ttl = 1;
++		EXPECT_VERDICT(test, p, BRIDGED, "similar MAC, TTL 1");
++	}
++	/* same MAC in a VLAN that is not routed */
++	p = out_pkt();
++	p.vid = 3;
++	EXPECT_VERDICT(test, p, BRIDGED, "router MAC in another VLAN");
++}
++
++/* Nothing may pass the switch that the firewall has not approved */
++static void hnat_test_firewall(struct kunit *test)
++{
++	struct test_flow tf = TEST_FLOW();
++	struct pkt p;
++
++	KUNIT_ASSERT_EQ(test, add_flow(test, &tf), 0);
++
++	p = out_pkt();
++	p.sip = IP(10, 9, 9, 9);
++	EXPECT_VERDICT(test, p, TO_CPU, "spoofed LAN source");
++	p.dip = 0xf0000001;
++	EXPECT_VERDICT(test, p, TO_CPU, "spoofed source to the gateway key");
++	p = out_pkt();
++	p.sip = IP(192, 168, 1, 77);
++	EXPECT_VERDICT(test, p, TO_CPU, "client without a connection");
++	p = in_pkt();
++	p.dip = CLIENT_IP;
++	p.dport = 22;
++	EXPECT_VERDICT(test, p, TO_CPU, "WAN to private address");
++	p = in_pkt();
++	p.dport = 22;
++	EXPECT_VERDICT(test, p, TO_CPU, "WAN to closed port");
++	p = in_pkt();
++	p.sip = IP(198, 51, 100, 21);
++	EXPECT_VERDICT(test, p, TO_CPU, "other remote host");
++}
++
++static void hnat_test_destroy(struct kunit *test)
++{
++	struct ctx *c = test->priv;
++	struct sim *s = c->sim;
++	struct test_flow a = TEST_FLOW();
++	struct test_flow b = TEST_FLOW(.cookie = { 2, 3 }, .priv_port = 40001,
++				       .pub_port = 50001);
++	struct pkt p = out_pkt();
++	struct flow_stats stats;
++
++	KUNIT_ASSERT_EQ(test, add_flow(test, &a), 0);
++	KUNIT_ASSERT_EQ(test, add_flow(test, &b), 0);
++	/* being offered again changes nothing */
++	KUNIT_EXPECT_EQ(test, add_flow(test, &a), 0);
++	KUNIT_EXPECT_EQ(test, NAPT_USED(s), 2);
++	KUNIT_EXPECT_EQ(test, HOST_USED(s), 2);
++
++	KUNIT_EXPECT_EQ(test, flow_cmd(test, 0x1001, FLOW_CLS_STATS, &stats), 0);
++	KUNIT_EXPECT_NE(test, stats.lastused, 0);
++	KUNIT_EXPECT_EQ(test, flow_cmd(test, 99, FLOW_CLS_STATS, NULL), -ENOENT);
++
++	KUNIT_EXPECT_EQ(test, flow_cmd(test, 0x1000, FLOW_CLS_DESTROY, NULL), 0);
++	KUNIT_EXPECT_EQ(test, flow_cmd(test, 0x1001, FLOW_CLS_DESTROY, NULL),
++			-ENOENT);
++	KUNIT_EXPECT_EQ(test, NAPT_USED(s), 1);
++	KUNIT_EXPECT_EQ(test, HOST_USED(s), 2);
++	KUNIT_EXPECT_EQ(test, s->reg[HNAT_REG_PUB_VALID / 4], 1);
++	EXPECT_VERDICT(test, p, TO_CPU, "destroyed connection");
++
++	KUNIT_EXPECT_EQ(test, flow_cmd(test, 3, FLOW_CLS_DESTROY, NULL), 0);
++	KUNIT_EXPECT_EQ(test, NAPT_USED(s), 0);
++	KUNIT_EXPECT_EQ(test, HOST_USED(s), 1);		/* the gateway */
++	KUNIT_EXPECT_EQ(test, s->reg[HNAT_REG_PUB_VALID / 4], 0);
++}
++
++static void hnat_test_unsupported(struct kunit *test)
++{
++	struct ctx *c = test->priv;
++	struct test_flow tf = TEST_FLOW();
++	struct test_flow wifi = TEST_FLOW(.client = lan_mac);
++	struct test_flow away = TEST_FLOW(.priv = IP(192, 168, 7, 9));
++	int flaw, dir;
++
++	for (flaw = FLAW_NONE + 1; flaw < FLAW_NUM; flaw++)
++		for (dir = 0; dir < 2; dir++)
++			KUNIT_EXPECT_EQ_MSG(test, send_rule(test, &tf, dir, flaw),
++					    -EOPNOTSUPP, "flaw %d", flaw);
++
++	/* client not behind a switch port, client outside the LAN subnet */
++	KUNIT_EXPECT_EQ(test, add_flow(test, &wifi), -EOPNOTSUPP);
++	KUNIT_EXPECT_EQ(test, add_flow(test, &away), -EOPNOTSUPP);
++	/* none of this may have touched the switch */
++	KUNIT_EXPECT_EQ(test, c->sim->writes, 0);
++	/* and a good flow still works */
++	KUNIT_EXPECT_EQ(test, add_flow(test, &tf), 0);
++}
++
++static void hnat_test_full(struct kunit *test)
++{
++	struct ctx *c = test->priv;
++	struct sim *s = c->sim;
++	int i, n, ok = 0, full = 0, paused = 0;
++	unsigned long writes;
++
++	s->ways = 4;
++	for (i = 0; i < 1500; i++) {
++		struct test_flow tf = TEST_FLOW(
++			.cookie = { 0x10000 + i * 2, 0x10001 + i * 2 },
++			.priv_port = 1024 + i * 7, .pub_port = 20000 + i);
++
++		switch (add_flow(test, &tf)) {
++		case 0:
++			ok++;
++			break;
++		case -ENOSPC:
++			full++;
++			msleep(260);	/* let the pause pass */
++			break;
++		case -EBUSY:
++			paused++;
++			break;
++		default:
++			KUNIT_FAIL(test, "unexpected error");
++		}
++		if (full == 3)
++			break;
++	}
++	KUNIT_EXPECT_EQ(test, full, 3);
++	KUNIT_EXPECT_GT(test, ok, 100);
++	KUNIT_EXPECT_EQ(test, NAPT_USED(s), ok);
++
++	/* clearing a well filled table must not touch every entry */
++	writes = s->writes;
++	ar8327_hnat_suspend(c->h);
++	ar8327_hnat_resume(c->h);
++	KUNIT_EXPECT_LT(test, s->writes - writes, 200);
++	KUNIT_EXPECT_EQ(test, NAPT_USED(s), 0);
++	KUNIT_EXPECT_EQ(test, HOST_USED(s), 0);
++	for (n = 0; n < 50; n++) {
++		struct test_flow tf = TEST_FLOW(
++			.cookie = { 0x10000 + n * 2, 0x10001 + n * 2 },
++			.priv_port = 1024 + n * 7, .pub_port = 20000 + n);
++
++		KUNIT_ASSERT_EQ(test, add_flow(test, &tf), 0);
++	}
++
++	for (; i >= 0; i--)
++		flow_cmd(test, 0x10000 + i * 2, FLOW_CLS_DESTROY, NULL);
++	KUNIT_EXPECT_EQ(test, NAPT_USED(s), 0);
++	KUNIT_EXPECT_EQ(test, HOST_USED(s), 1);
++	KUNIT_EXPECT_EQ(test, s->reg[HNAT_REG_PUB_VALID / 4], 0);
++}
++
++static void hnat_test_ageing(struct kunit *test)
++{
++	struct ctx *c = test->priv;
++	struct sim *s = c->sim;
++	struct test_flow a = TEST_FLOW();
++	struct test_flow b = TEST_FLOW(.cookie = { 2, 3 }, .priv_port = 40001,
++				       .pub_port = 50001);
++	int i;
++
++	KUNIT_ASSERT_EQ(test, add_flow(test, &a), 0);
++	KUNIT_ASSERT_EQ(test, add_flow(test, &b), 0);
++	ar8327_hnat_age(c->h);
++	KUNIT_EXPECT_EQ(test, NAPT_USED(s), 2);
++
++	for (i = 0; i < HNAT_NAPT_ENTRIES; i++)
++		if (s->napt_used[i] && s->napt[i][1] >> 16 == 40000)
++			s->napt[i][4] = HNAT_NAPT_AGE_EXPIRED;
++	/* an entry the driver does not know must go as well */
++	for (i = 0; s->napt_used[i]; i++)
++		;
++	memset(s->napt[i], 0, sizeof(s->napt[i]));
++	s->napt[i][4] = HNAT_NAPT_AGE_EXPIRED;
++	s->napt_used[i] = true;
++
++	ar8327_hnat_age(c->h);
++	KUNIT_EXPECT_EQ(test, NAPT_USED(s), 1);
++	KUNIT_EXPECT_EQ(test, flow_cmd(test, 0x1000, FLOW_CLS_STATS, NULL),
++			-ENOENT);
++	KUNIT_EXPECT_EQ(test, flow_cmd(test, 2, FLOW_CLS_STATS, NULL), 0);
++	/* traffic resumes: the flowtable offers the flow again */
++	KUNIT_EXPECT_EQ(test, add_flow(test, &a), 0);
++	KUNIT_EXPECT_EQ(test, NAPT_USED(s), 2);
++}
++
++/* Keep adding flows across the first scan deadline, without calling age(). */
++static void hnat_test_ageing_under_load(struct kunit *test)
++{
++	struct ctx *c = test->priv;
++	struct test_flow a = TEST_FLOW();
++	struct sim *s = c->sim;
++	unsigned long deadline;
++	int i, err;
++
++	KUNIT_ASSERT_EQ(test, add_flow(test, &a), 0);
++	for (i = 0; i < HNAT_NAPT_ENTRIES; i++)
++		if (s->napt_used[i])
++			s->napt[i][4] = HNAT_NAPT_AGE_EXPIRED;
++
++	deadline = jiffies + 15 * HZ;
++	for (i = 0; time_before(jiffies, deadline); i++) {
++		struct test_flow b = TEST_FLOW(.cookie = { 2 * i, 2 * i + 1 },
++					       .priv_port = 41000 + i,
++					       .pub_port = 51000 + i);
++
++		KUNIT_ASSERT_EQ(test, add_flow(test, &b), 0);
++		msleep(500);
++		err = flow_cmd(test, a.cookie[0], FLOW_CLS_STATS, NULL);
++		if (err == -ENOENT)
++			return;
++		KUNIT_ASSERT_EQ(test, err, 0);
++	}
++	KUNIT_FAIL(test, "new flows postponed the ageing scan");
++}
++
++static void hnat_test_topology(struct kunit *test)
++{
++	struct ctx *c = test->priv;
++	struct sim *s = c->sim;
++	struct test_flow a = TEST_FLOW();
++	struct test_flow b = TEST_FLOW(.cookie = { 2, 3 }, .priv_port = 40001,
++				       .gateway = gw2_mac);
++	struct test_flow tagged = TEST_FLOW(.cookie = { 4, 5 },
++					    .wan_vid = TAGGED_VID);
++	struct pkt p = out_pkt();
++
++	KUNIT_ASSERT_EQ(test, add_flow(test, &a), 0);
++	KUNIT_EXPECT_EQ(test, add_flow(test, &b), -EBUSY);
++	KUNIT_EXPECT_EQ(test, NAPT_USED(s), 1);
++	KUNIT_ASSERT_EQ(test, flow_cmd(test, 0x1000, FLOW_CLS_DESTROY, NULL), 0);
++
++	KUNIT_ASSERT_EQ(test, add_flow(test, &b), 0);
++	p.sport = 40001;
++	KUNIT_EXPECT_EQ(test, sim_forward(s, &p), ROUTED);
++	KUNIT_EXPECT_MEMEQ(test, p.dmac, gw2_mac, ETH_ALEN);
++	KUNIT_ASSERT_EQ(test, flow_cmd(test, 2, FLOW_CLS_DESTROY, NULL), 0);
++
++	KUNIT_ASSERT_EQ(test, add_flow(test, &tagged), 0);
++	KUNIT_EXPECT_EQ(test, s->reg[HNAT_REG_ROUTER_EG / 4], 0x22);
++}
++
++static void hnat_test_move(struct kunit *test)
++{
++	struct ctx *c = test->priv;
++	struct sim *s = c->sim;
++	struct test_flow a = TEST_FLOW();
++	struct test_flow b = TEST_FLOW(.cookie = { 2, 3 }, .priv_port = 40001,
++				       .pub_port = 50001);
++	struct pkt p;
++
++	KUNIT_ASSERT_EQ(test, add_flow(test, &a), 0);
++	s->client_port = 5;
++	KUNIT_ASSERT_EQ(test, add_flow(test, &b), 0);
++	p = in_pkt();
++	KUNIT_EXPECT_EQ(test, sim_forward(s, &p), ROUTED);
++	KUNIT_EXPECT_EQ(test, p.port, 5);
++	KUNIT_EXPECT_EQ(test, HOST_USED(s), 2);
++}
++
++static void hnat_test_suspend(struct kunit *test)
++{
++	struct ctx *c = test->priv;
++	struct sim *s = c->sim;
++	struct test_flow tf = TEST_FLOW();
++	static const u32 regs[] = {
++		HNAT_REG_MODULE_EN, HNAT_REG_VLAN_TRANS, HNAT_REG_FWD_CTRL0,
++		HNAT_REG_PKT_CTRL, HNAT_REG_ROUTER_DEFV(0),
++		HNAT_REG_ROUTER_DEFV(2), HNAT_REG_ROUTER_DEFV(4),
++		HNAT_REG_ROUTER_DEFV(6), HNAT_REG_ROUTER_EG,
++		HNAT_REG_ROUTER_CTRL, HNAT_REG_ARP_LEARN, HNAT_REG_NAT_CTRL,
++	};
++	u32 before[ARRAY_SIZE(regs)];
++	struct pkt p = out_pkt();
++	int i, slot;
++
++	for (i = 0; i < ARRAY_SIZE(regs); i++) {
++		/* arbitrary but harmless values the driver must put back */
++		s->reg[regs[i] / 4] = 0x01000400 + (i << 28);
++		before[i] = s->reg[regs[i] / 4];
++	}
++
++	KUNIT_ASSERT_EQ(test, add_flow(test, &tf), 0);
++	ar8327_hnat_suspend(c->h);
++	KUNIT_EXPECT_EQ(test, add_flow(test, &tf), -EBUSY);
++	for (i = 0; i < ARRAY_SIZE(regs); i++)
++		KUNIT_EXPECT_EQ_MSG(test, s->reg[regs[i] / 4], before[i],
++				    "register %#x", regs[i]);
++	KUNIT_EXPECT_EQ(test, NAPT_USED(s), 0);
++	KUNIT_EXPECT_EQ(test, HOST_USED(s), 0);
++	for (slot = 0; slot < HNAT_ACL_SLOTS; slot++)
++		KUNIT_EXPECT_EQ(test, s->reg[HNAT_REG_ACL_MASK(slot, 4) / 4], 0);
++	EXPECT_VERDICT(test, p, BRIDGED, "suspended");
++
++	ar8327_hnat_resume(c->h);
++	KUNIT_EXPECT_EQ(test, add_flow(test, &tf), 0);
++	EXPECT_VERDICT(test, p, ROUTED, "resumed");
++}
++
++static void hnat_test_stuck(struct kunit *test)
++{
++	struct ctx *c = test->priv;
++	struct test_flow tf = TEST_FLOW();
++	struct pkt p = out_pkt();
++
++	c->sim->stuck = true;
++	KUNIT_EXPECT_LT(test, add_flow(test, &tf), 0);
++	EXPECT_VERDICT(test, p, BRIDGED, "failed engine");
++	KUNIT_EXPECT_EQ(test, add_flow(test, &tf), -EIO);
++	c->sim->stuck = false;
++	/* a switch reset gives it another chance */
++	ar8327_hnat_suspend(c->h);
++	ar8327_hnat_resume(c->h);
++	KUNIT_EXPECT_EQ(test, add_flow(test, &tf), 0);
++}
++
++static void hnat_test_failed_delete(struct kunit *test)
++{
++	struct ctx *c = test->priv;
++	struct sim *s = c->sim;
++	struct test_flow a = TEST_FLOW();
++	struct test_flow b = TEST_FLOW(.cookie = { 2, 3 }, .priv_port = 40001,
++				       .pub_port = 50001);
++	struct pkt p = out_pkt();
++
++	/* Shared host and public IP stay valid if only one flow is removed. */
++	KUNIT_ASSERT_EQ(test, add_flow(test, &a), 0);
++	KUNIT_ASSERT_EQ(test, add_flow(test, &b), 0);
++	s->stuck = true;
++	KUNIT_EXPECT_EQ(test, flow_cmd(test, a.cookie[0], FLOW_CLS_DESTROY, NULL),
++			-EIO);
++	KUNIT_EXPECT_EQ(test, NAPT_USED(s), 2);
++	KUNIT_EXPECT_EQ(test, s->reg[HNAT_REG_MODULE_EN / 4], BIT(0));
++	EXPECT_VERDICT(test, p, BRIDGED, "stale entry after timeout");
++	KUNIT_EXPECT_LT(test, flow_cmd(test, b.cookie[0], FLOW_CLS_STATS, NULL), 0);
++	s->stuck = false;
++	KUNIT_EXPECT_EQ(test, add_flow(test, &a), -EIO);
++
++	ar8327_hnat_suspend(c->h);
++	ar8327_hnat_resume(c->h);
++	KUNIT_EXPECT_EQ(test, flow_cmd(test, b.cookie[0], FLOW_CLS_STATS, NULL),
++			-ENOENT);
++	KUNIT_ASSERT_EQ(test, add_flow(test, &b), 0);
++	KUNIT_EXPECT_EQ(test, NAPT_USED(s), 1);
++	EXPECT_VERDICT(test, p, TO_CPU, "stale entry flushed on restart");
++
++	/* A completed delete without the success bit must also stop L3. */
++	memset(s->napt_used, 0, sizeof(s->napt_used));
++	KUNIT_EXPECT_EQ(test, flow_cmd(test, b.cookie[0], FLOW_CLS_DESTROY, NULL),
++			-EIO);
++	KUNIT_EXPECT_EQ(test, s->reg[HNAT_REG_MODULE_EN / 4], BIT(0));
++	ar8327_hnat_suspend(c->h);
++	ar8327_hnat_resume(c->h);
++	KUNIT_ASSERT_EQ(test, add_flow(test, &a), 0);
++}
++
++static void hnat_test_random(struct kunit *test)
++{
++	struct ctx *c = test->priv;
++	struct sim *s = c->sim;
++	static bool live[256];
++	struct rnd_state rnd;
++	int i, n, cnt = 0;
++
++	prandom_seed_state(&rnd, 1);
++	memset(live, 0, sizeof(live));
++	for (i = 0; i < 4000; i++) {
++		struct test_flow tf;
++		struct pkt p = out_pkt();
++
++		n = prandom_u32_state(&rnd) % ARRAY_SIZE(live);
++		tf = TEST_FLOW(.cookie = { 0x100 + n * 2, 0x101 + n * 2 },
++			       .priv = CLIENT_IP + n % 50,
++			       .priv_port = 3000 + n, .pub_port = 6000 + n,
++			       .remote = REMOTE_IP + n % 7,
++			       .proto = n & 1 ? IPPROTO_UDP : IPPROTO_TCP);
++		p.sip = tf.priv;
++		p.dip = tf.remote;
++		p.sport = tf.priv_port;
++		p.proto = tf.proto;
++
++		if (prandom_u32_state(&rnd) & 1) {
++			KUNIT_ASSERT_EQ(test, add_flow(test, &tf), 0);
++			cnt += !live[n];
++			live[n] = true;
++		} else {
++			flow_cmd(test, tf.cookie[i & 1], FLOW_CLS_DESTROY, NULL);
++			cnt -= live[n];
++			live[n] = false;
++		}
++		KUNIT_ASSERT_EQ(test, sim_forward(s, &p) == ROUTED, live[n]);
++		if (live[n])
++			KUNIT_ASSERT_EQ(test, p.sport, tf.pub_port);
++	}
++	KUNIT_EXPECT_EQ(test, NAPT_USED(s), cnt);
++}
++
++/* ---- setup ---- */
++
++static int hnat_test_init(struct kunit *test)
++{
++	struct flow_block_offload bo = {
++		.command = FLOW_BLOCK_BIND,
++		.binder_type = FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS,
++	};
++	struct ctx *c;
++
++	c = kunit_kzalloc(test, sizeof(*c), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, c);
++	test->priv = c;
++	c->sim = kvzalloc(sizeof(*c->sim), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, c->sim);
++	c->sim->reg = kvcalloc(SIM_REGS, sizeof(u32), GFP_KERNEL);
++	KUNIT_ASSERT_NOT_NULL(test, c->sim->reg);
++	c->sim->ways = HNAT_NAPT_ENTRIES;
++	c->sim->client_port = 3;
++	c->sim->reg[HNAT_REG_MODULE_EN / 4] = BIT(0);
++
++	c->dev = alloc_etherdev(0);
++	c->other = alloc_etherdev(0);
++	KUNIT_ASSERT_NOT_NULL(test, c->dev);
++	KUNIT_ASSERT_NOT_NULL(test, c->other);
++	c->dev->ifindex = 42;
++	c->other->ifindex = 43;
++
++	c->h = ar8327_hnat_create(&sim_ops, c->sim, "kunit");
++	KUNIT_ASSERT_NOT_NULL(test, c->h);
++
++	INIT_LIST_HEAD(&c->block.cb_list);
++	INIT_LIST_HEAD(&bo.cb_list);
++	bo.block = &c->block;
++	KUNIT_ASSERT_EQ(test, ar8327_hnat_setup_ft(c->h, c->dev, &bo), 0);
++	list_splice(&bo.cb_list, &c->block.cb_list);
++	return 0;
++}
++
++static void hnat_test_exit(struct kunit *test)
++{
++	struct flow_block_offload bo = {
++		.command = FLOW_BLOCK_UNBIND,
++		.binder_type = FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS,
++	};
++	struct flow_block_cb *cb, *tmp;
++	struct ctx *c = test->priv;
++	struct sim *s = c->sim;
++
++	INIT_LIST_HEAD(&bo.cb_list);
++	bo.block = &c->block;
++	KUNIT_EXPECT_EQ(test, ar8327_hnat_setup_ft(c->h, c->dev, &bo), 0);
++	list_for_each_entry_safe(cb, tmp, &bo.cb_list, list) {
++		list_del(&cb->list);
++		flow_block_cb_free(cb);
++	}
++
++	/* unbinding must leave a plain switch behind */
++	KUNIT_EXPECT_EQ(test, NAPT_USED(s), 0);
++	KUNIT_EXPECT_EQ(test, HOST_USED(s), 0);
++	KUNIT_EXPECT_EQ(test, s->reg[HNAT_REG_MODULE_EN / 4] &
++			(HNAT_MODULE_EN_L3 | HNAT_MODULE_EN_ACL), 0);
++	KUNIT_EXPECT_EQ_MSG(test, s->bad, 0, "register protocol violations");
++
++	ar8327_hnat_destroy(c->h);
++	free_netdev(c->dev);
++	free_netdev(c->other);
++	kvfree(s->reg);
++	kvfree(s);
++}
++
++static struct kunit_case hnat_test_cases[] = {
++	KUNIT_CASE(hnat_test_encoding),
++	KUNIT_CASE(hnat_test_translate),
++	KUNIT_CASE(hnat_test_punt),
++	KUNIT_CASE(hnat_test_bridging),
++	KUNIT_CASE(hnat_test_firewall),
++	KUNIT_CASE(hnat_test_destroy),
++	KUNIT_CASE(hnat_test_unsupported),
++	KUNIT_CASE(hnat_test_full),
++	KUNIT_CASE(hnat_test_ageing),
++	KUNIT_CASE(hnat_test_topology),
++	KUNIT_CASE(hnat_test_move),
++	KUNIT_CASE(hnat_test_suspend),
++	KUNIT_CASE(hnat_test_stuck),
++	KUNIT_CASE(hnat_test_failed_delete),
++	KUNIT_CASE_SLOW(hnat_test_ageing_under_load),
++	KUNIT_CASE_SLOW(hnat_test_random),
++	{}
++};
++
++static struct kunit_suite hnat_test_suite = {
++	.name = "ar8327-hnat",
++	.init = hnat_test_init,
++	.exit = hnat_test_exit,
++	.test_cases = hnat_test_cases,
++};
++kunit_test_suite(hnat_test_suite);
++
++MODULE_DESCRIPTION("KUnit test for the AR8337 hardware NAT offload");
++MODULE_LICENSE("GPL");
+diff --git a/target/linux/generic/files/include/linux/ar8216_hnat.h b/target/linux/generic/files/include/linux/ar8216_hnat.h
+new file mode 100644
+index 0000000..8f42686
+--- /dev/null
++++ b/target/linux/generic/files/include/linux/ar8216_hnat.h
+@@ -0,0 +1,24 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __AR8216_HNAT_H
++#define __AR8216_HNAT_H
++
++#include <linux/errno.h>
++
++struct device_node;
++struct flow_block_offload;
++struct net_device;
++
++#if IS_ENABLED(CONFIG_AR8216_PHY_HNAT)
++/* Bind the flowtable block of @dev to the switch described by @np */
++int ar8xxx_hnat_setup_ft(struct device_node *np, struct net_device *dev,
++			 struct flow_block_offload *bo);
++#else
++static inline int ar8xxx_hnat_setup_ft(struct device_node *np,
++				       struct net_device *dev,
++				       struct flow_block_offload *bo)
++{
++	return -EOPNOTSUPP;
++}
++#endif
++
++#endif
+diff --git a/target/linux/generic/hack-6.18/700-swconfig_switch_drivers.patch b/target/linux/generic/hack-6.18/700-swconfig_switch_drivers.patch
+index 60b3f3c..345b5d2 100644
+--- a/target/linux/generic/hack-6.18/700-swconfig_switch_drivers.patch
++++ b/target/linux/generic/hack-6.18/700-swconfig_switch_drivers.patch
+@@ -12,7 +12,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
+ 
+ --- a/drivers/net/phy/Kconfig
+ +++ b/drivers/net/phy/Kconfig
+-@@ -82,6 +82,80 @@ config SFP
++@@ -82,6 +82,97 @@ config SFP
+  	depends on HWMON || HWMON=n
+  	select MDIO_I2C
+  
+@@ -44,6 +44,23 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
+ +	bool "Atheros AR8216 switch LED support"
+ +	depends on (AR8216_PHY && LEDS_CLASS)
+ +
+++config AR8216_PHY_HNAT
+++	bool "Hardware NAT offload for AR8337/QCA8337"
+++	depends on AR8216_PHY && INET && VLAN_8021Q=y
+++	help
+++	  Let the switch translate and forward established TCP and UDP
+++	  connections between its LAN and WAN ports. It is used by flowtables
+++	  with "flags offload" on boards that opt in through the device tree.
+++
+++	  Experimental: the switch registers are not publicly documented.
+++
+++config AR8216_PHY_HNAT_KUNIT_TEST
+++	tristate "KUnit test for the AR8337 hardware NAT offload" if !KUNIT_ALL_TESTS
+++	depends on KUNIT && AR8216_PHY_HNAT
+++	default KUNIT_ALL_TESTS
+++	help
+++	  Run the offload code against a software model of the switch.
+++
+ +source "drivers/net/phy/b53/Kconfig"
+ +
+ +config IP17XX_PHY
+@@ -95,7 +112,7 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
+  config AS21XXX_PHY
+ --- a/drivers/net/phy/Makefile
+ +++ b/drivers/net/phy/Makefile
+-@@ -21,6 +21,21 @@ obj-$(CONFIG_PHYLIB)		+= libphy.o
++@@ -21,6 +21,23 @@ obj-$(CONFIG_PHYLIB)		+= libphy.o
+  obj-$(CONFIG_PHYLIB)		+= mdio_devres.o
+  obj-$(CONFIG_PHY_PACKAGE)	+= phy_package.o
+  
+@@ -104,6 +121,8 @@ Signed-off-by: Felix Fietkau <nbd@nbd.name>
+ +obj-$(CONFIG_AR8216_PHY)	+= ar8xxx.o
+ +ar8xxx-y			+= ar8216.o
+ +ar8xxx-y			+= ar8327.o
+++ar8xxx-$(CONFIG_AR8216_PHY_HNAT)	+= ar8327_hnat.o
+++obj-$(CONFIG_AR8216_PHY_HNAT_KUNIT_TEST)	+= ar8327_hnat_test.o
+ +obj-$(CONFIG_SWCONFIG_B53)	+= b53/
+ +obj-$(CONFIG_IP17XX_PHY)	+= ip17xx.o
+ +obj-$(CONFIG_PSB6970_PHY)	+= psb6970.o

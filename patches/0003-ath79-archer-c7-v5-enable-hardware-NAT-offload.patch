@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ath79-qca8337-hnat <noreply@ath79-qca8337-hnat.invalid>
+Date: Mon, 28 Dec 2026 01:19:34 +0000
+Subject: [PATCH 3/3] ath79: archer-c7-v5: enable hardware NAT offload
+
+LAN and WAN are ports of the same AR8337 and share one link to the CPU, so
+every routed packet crosses it twice. The stock firmware lets the switch
+handle these connections as well.
+
+It is only used when hardware flow offloading is enabled in the firewall.
+---
+ target/linux/ath79/dts/qca9563_tplink_archer-c7-v5.dts  | 2 ++
+ target/linux/ath79/dts/qca9563_tplink_archer-x7-v5.dtsi | 2 +-
+ 2 files changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/target/linux/ath79/dts/qca9563_tplink_archer-c7-v5.dts b/target/linux/ath79/dts/qca9563_tplink_archer-c7-v5.dts
+index 89b2244..ac43b81 100644
+--- a/target/linux/ath79/dts/qca9563_tplink_archer-c7-v5.dts
++++ b/target/linux/ath79/dts/qca9563_tplink_archer-c7-v5.dts
+@@ -97,6 +97,8 @@
+ };
+ 
+ &eth0 {
++	qca,hnat-switch = <&switch0>;
++
+ 	nvmem-cells = <&macaddr_info_8 0>;
+ 	nvmem-cell-names = "mac-address";
+ };
+diff --git a/target/linux/ath79/dts/qca9563_tplink_archer-x7-v5.dtsi b/target/linux/ath79/dts/qca9563_tplink_archer-x7-v5.dtsi
+index 439f87b..646c972 100644
+--- a/target/linux/ath79/dts/qca9563_tplink_archer-x7-v5.dtsi
++++ b/target/linux/ath79/dts/qca9563_tplink_archer-x7-v5.dtsi
+@@ -129,7 +129,7 @@
+ &mdio0 {
+ 	status = "okay";
+ 
+-	ethernet-switch@10 {
++	switch0: ethernet-switch@10 {
+ 		compatible = "qca,ar8327";
+ 		reg = <0x10>;
+ 		qca,mib-poll-interval = <500>;
